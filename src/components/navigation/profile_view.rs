@@ -1,6 +1,7 @@
 //! The elevation profile of a walk: an area chart of height against distance, with the total
 //! climb and descent, and a crosshair readout under the pointer (or finger, dragged along it).
 
+use crate::components::theme;
 use std::rc::Rc;
 
 use freya::{
@@ -17,13 +18,9 @@ use super::{
     maneuvers::distance_text,
 };
 
-const TEXT: Color = Color::from_rgb(32, 33, 36);
-const TEXT_MUTED: Color = Color::from_rgb(95, 99, 104);
-const TEXT_FAINT: Color = Color::from_rgb(140, 144, 150);
 /// The series hue (the dataviz palette's slot 1, 4.2:1 on the sheet); its area a ~10% wash.
 const SERIES: Color = Color::from_rgb(42, 120, 214);
 const GRID: Color = Color::from_rgb(232, 234, 237);
-const SURFACE: Color = Color::from_argb(250, 255, 255, 255);
 
 const CHART_HEIGHT: f32 = 96.0;
 /// A flat walk still gets this much vertical range, so a 2 m bump doesn't look like a hill.
@@ -45,6 +42,7 @@ pub struct ElevationProfile {
 
 impl Component for ElevationProfile {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let state = use_state(|| Load::Loading);
         // Fraction of the chart's width under the pointer.
         let mut hover = use_state(|| None::<f32>);
@@ -101,14 +99,14 @@ impl Component for ElevationProfile {
                     .width(Size::flex(1.0))
                     .font_size(text_size(12.0))
                     .font_weight(FontWeight::BOLD)
-                    .color(TEXT_MUTED),
+                    .color(theme::text_muted()),
             )
             .child(match hovered {
                 Some((_, along, height)) => label()
                     .text(format!("{} · {:.0} m", distance_text(along), height))
                     .font_size(text_size(12.0))
                     .font_weight(FontWeight::BOLD)
-                    .color(TEXT)
+                    .color(theme::text())
                     .into_element(),
                 None => rect()
                     .horizontal()
@@ -273,12 +271,12 @@ fn draw(
         cross.set_anti_alias(true);
         cross.set_style(PaintStyle::Stroke);
         cross.set_stroke_width(1.0);
-        cross.set_color(TEXT_FAINT);
+        cross.set_color(theme::text_faint());
         canvas.draw_line((cross_x, 0.0), (cross_x, height), &cross);
         // The point, ringed in the surface colour so it stands off the line.
         let mut dot = Paint::default();
         dot.set_anti_alias(true);
-        dot.set_color(SURFACE);
+        dot.set_color(theme::surface());
         canvas.draw_circle((cross_x, y(z)), 6.0, &dot);
         dot.set_color(SERIES);
         canvas.draw_circle((cross_x, y(z)), 4.0, &dot);
@@ -289,14 +287,14 @@ fn small_icon(svg: bytes::Bytes) -> SvgViewer {
     SvgViewer::new(svg)
         .width(Size::px(14.))
         .height(Size::px(14.))
-        .color(TEXT_MUTED)
+        .color(theme::text_muted())
 }
 
 fn stat(metres: f64) -> Element {
     label()
         .text(format!("{metres:.0} m"))
         .font_size(text_size(12.0))
-        .color(TEXT)
+        .color(theme::text())
         .into_element()
 }
 
@@ -304,5 +302,5 @@ fn axis_label(text: String) -> Label {
     label()
         .text(text)
         .font_size(text_size(10.0))
-        .color(TEXT_FAINT)
+        .color(theme::text_faint())
 }

@@ -50,6 +50,8 @@ pub enum ManeuverKind {
     ExitRight,
     /// Into the traffic of the road being joined.
     Merge,
+    /// At a stop on the way (`Maneuver::street` names it): the trip goes on from there.
+    Waypoint,
     Arrive,
 }
 
@@ -98,6 +100,47 @@ pub fn classify_turn(angle: f64) -> Option<ManeuverKind> {
     Some(kind)
 }
 
+/// Where a lane leads, as a lane's markings say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneDirection {
+    Straight,
+    SlightLeft,
+    Left,
+    SharpLeft,
+    SlightRight,
+    Right,
+    SharpRight,
+    UTurn,
+}
+
+impl LaneDirection {
+    /// An OSRM lane indication (`"slight left"`, …); `None` for `"none"` or unknown ones.
+    pub fn from_indication(indication: &str) -> Option<Self> {
+        Some(match indication {
+            "straight" => Self::Straight,
+            "slight left" => Self::SlightLeft,
+            "left" => Self::Left,
+            "sharp left" => Self::SharpLeft,
+            "slight right" => Self::SlightRight,
+            "right" => Self::Right,
+            "sharp right" => Self::SharpRight,
+            "uturn" => Self::UTurn,
+            _ => return None,
+        })
+    }
+}
+
+/// One lane of the road where an instruction applies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lane {
+    /// Where it leads (several for a shared lane); empty when unmarked.
+    pub directions: Vec<LaneDirection>,
+    /// The route can take it.
+    pub valid: bool,
+    /// The direction it's taken in, when `valid`.
+    pub taken: Option<LaneDirection>,
+}
+
 /// One instruction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Maneuver {
@@ -112,6 +155,12 @@ pub struct Maneuver {
     pub heading: f64,
     /// For `Roundabout`: which exit (1 = the first).
     pub exit: Option<u32>,
+    /// The lanes where it applies, left to right, when the router knows them (driving).
+    pub lanes: Vec<Lane>,
+    /// What the signposts there say (see `route::signpost`), driving.
+    pub towards: Option<String>,
+    /// For an exit off a motorway: its number, as signed.
+    pub exit_number: Option<String>,
 }
 
 /// A step with its instruction already known, as IGN's router gives them: the instruction
@@ -121,6 +170,10 @@ pub struct GivenStep {
     pub kind: ManeuverKind,
     pub street: Option<String>,
     pub exit: Option<u32>,
+    /// See [`Maneuver::lanes`].
+    pub lanes: Vec<Lane>,
+    pub towards: Option<String>,
+    pub exit_number: Option<String>,
     /// `(lon, lat)` path.
     pub points: Vec<(f64, f64)>,
 }
@@ -199,6 +252,9 @@ pub fn assemble(steps: &[GivenStep]) -> (Vec<(f64, f64)>, Vec<Maneuver>) {
             distance_m: 0.0,
             heading: 0.0,
             exit: step.exit,
+            lanes: step.lanes.clone(),
+            towards: step.towards.clone(),
+            exit_number: step.exit_number.clone(),
         });
     }
     if points.len() < 2 {
@@ -263,6 +319,9 @@ pub fn build(steps: &[RawStep]) -> (Vec<(f64, f64)>, Vec<Maneuver>) {
         distance_m: 0.0,
         heading: heading_at(0.0, true),
         exit: None,
+        lanes: Vec::new(),
+        towards: None,
+        exit_number: None,
     }];
     let mut street = steps
         .first()
@@ -335,6 +394,9 @@ fn maneuver(kind: ManeuverKind, street: Option<String>, at: usize) -> Maneuver {
         distance_m: 0.0,
         heading: 0.0,
         exit: None,
+        lanes: Vec::new(),
+        towards: None,
+        exit_number: None,
     }
 }
 
@@ -372,9 +434,22 @@ pub fn instruction_text(maneuver: &Maneuver, destination: &str) -> String {
         ManeuverKind::KeepRight => onto("Keep right"),
         ManeuverKind::RampLeft => onto("Take the ramp on the left"),
         ManeuverKind::RampRight => onto("Take the ramp on the right"),
-        ManeuverKind::ExitLeft => onto("Take the exit on the left"),
-        ManeuverKind::ExitRight => onto("Take the exit on the right"),
+        ManeuverKind::ExitLeft | ManeuverKind::ExitRight => {
+            let side = if maneuver.kind == ManeuverKind::ExitLeft {
+                "left"
+            } else {
+                "right"
+            };
+            match &maneuver.exit_number {
+                Some(number) => onto(&format!("Take exit {number} on the {side}")),
+                None => onto(&format!("Take the exit on the {side}")),
+            }
+        }
         ManeuverKind::Merge => onto("Merge"),
+        ManeuverKind::Waypoint => match &maneuver.street {
+            Some(stop) => format!("Arrive at {stop}"),
+            None => "Arrive at your stop".to_string(),
+        },
         ManeuverKind::Arrive if destination.is_empty() => "Arrive".to_string(),
         ManeuverKind::Arrive => format!("Arrive at {destination}"),
     }
@@ -405,6 +480,18 @@ fn compass_word(heading: f64) -> &'static str {
     WORDS[((heading.rem_euclid(360.0) + 22.5) / 45.0) as usize % 8]
 }
 
+/// The arrow a lane strip shows for `direction`.
+pub fn lane_icon(direction: LaneDirection) -> Bytes {
+    match direction {
+        LaneDirection::Straight => lucide::arrow_up(),
+        LaneDirection::SlightLeft => lucide::arrow_up_left(),
+        LaneDirection::Left | LaneDirection::SharpLeft => lucide::corner_up_left(),
+        LaneDirection::SlightRight => lucide::arrow_up_right(),
+        LaneDirection::Right | LaneDirection::SharpRight => lucide::corner_up_right(),
+        LaneDirection::UTurn => lucide::undo_2(),
+    }
+}
+
 pub fn maneuver_icon(kind: ManeuverKind) -> Bytes {
     match kind {
         ManeuverKind::Depart => lucide::navigation(),
@@ -423,6 +510,7 @@ pub fn maneuver_icon(kind: ManeuverKind) -> Bytes {
             lucide::arrow_up_right()
         }
         ManeuverKind::Merge => lucide::merge(),
+        ManeuverKind::Waypoint => lucide::map_pin(),
         ManeuverKind::Arrive => lucide::flag(),
     }
 }

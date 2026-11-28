@@ -5,6 +5,7 @@
 //! sheet's Walk and Drive tabs start it (`ui::RoutePreview`), and `ui::NavigationBanner` follows
 //! the location readings while it runs: progress, re-routing, the map, the banner.
 
+pub mod along;
 pub mod elevation;
 pub(crate) mod geo;
 pub mod maneuvers;
@@ -12,26 +13,33 @@ pub mod profile_view;
 pub mod route;
 pub mod session;
 pub mod streets;
+pub mod sun;
 pub mod ui;
 
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 use freya::prelude::*;
 use map_component::{
-    Insets, MapController, OverlayPath, RouteOverlay, util::viewport::lonlat_to_world,
+    Insets, MapController, MapRotation, OverlayPath, RouteOverlay, UserLocation,
+    util::{tiles::background_delay, viewport::lonlat_to_world},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use torin::geometry::CursorPoint;
 
 use crate::{
     components::transit::Endpoint,
-    location::{self, Fix},
-    mobile::{self, Haptic, haptic, keep_screen_on},
+    location::{self, Fix, Heading, HeadingAccuracy},
+    mobile::{self, Haptic, chime, haptic, keep_screen_on, set_guidance},
 };
 
 use self::{
-    geo::point_at,
-    route::{Profile, Route, fetch_route},
+    geo::{bearing, point_at},
+    maneuvers::{ManeuverKind, instruction_text},
+    route::{Profile, Route, RouteOptions, Waypoints, fetch_route, with_speed_limits},
     session::{Progress, Status, Tuning, Update},
 };
 
@@ -47,13 +55,61 @@ const DRIVE_FAST_MPS: f64 = 30.0;
 /// The driving zoom only follows the speed once it's this far from the target: small speed
 /// changes don't keep the map breathing in and out.
 const DRIVE_ZOOM_STEP: f32 = 0.4;
-/// Driving: the map centres this many seconds ahead of the car along the route (at most
-/// [`LOOK_AHEAD_MAX_M`]), so more of the road ahead shows than of the road behind.
-const LOOK_AHEAD_S: f64 = 6.0;
-const LOOK_AHEAD_MAX_M: f64 = 250.0;
+/// Heading-up (driving, cycling): the position sits this share of the free map's height below
+/// its middle, so more of the road ahead shows than of the road behind.
+const HEADING_UP_DROP: f32 = 0.2;
+/// Each fix turns the map this share of the way to the new heading: a bend eases round over a
+/// few fixes instead of snapping. Without motion sensors only (see [`Session::mount_offset`]).
+const HEADING_EASING: f32 = 0.6;
+/// Each sensor heading (~20 a second) turns the map this share of the way: smooth, yet only a
+/// fraction of a second behind.
+const SENSOR_EASING: f32 = 0.35;
+/// Driving, each dead reckoning step (see [`RECKON_EVERY`]) turns the map this share of the way
+/// to the route's heading where the car is carried to: round a bend as the car goes round it.
+const RECKON_EASING: f32 = 0.15;
+/// Each fix that measures it moves the learnt mount offset this share of the way.
+const OFFSET_LEARNING: f32 = 0.25;
+/// The offset is only measured moving at least this fast (m/s), on a stretch of route straight
+/// to within [`STRAIGHT_DEG`] over [`STRAIGHT_SPAN_M`] either side: the vehicle then surely
+/// faces along the route.
+const LEARN_MIN_SPEED: f64 = 3.0;
+const STRAIGHT_DEG: f32 = 10.0;
+const STRAIGHT_SPAN_M: f64 = 20.0;
+/// Driving towards a turn, the map zooms in from this far…
+const APPROACH_FROM_M: f64 = 350.0;
+/// …to [`APPROACH_ZOOM`] by this far, so the junction's shape shows.
+const APPROACH_NEAR_M: f64 = 120.0;
+const APPROACH_ZOOM: f32 = 17.5;
+/// Faster than this (m/s) is on the move, for closing the route overview (see
+/// [`Session::overview`]): above a walking pace driving or riding, above standing on foot.
+fn moving(profile: Profile, speed_mps: Option<f64>) -> bool {
+    let threshold = match profile {
+        Profile::Walk => 0.8,
+        Profile::Bike | Profile::Car => 2.5,
+    };
+    speed_mps.is_some_and(|speed| speed >= threshold)
+}
+/// A chime over the speed limit, at most this often.
+const CHIME_EVERY_S: f64 = 30.0;
+/// Over the limit by more than this (km/h) is speeding: speedometers read high, GPS a bit
+/// either way.
+pub const SPEEDING_MARGIN_KMH: u32 = 3;
 /// Screen kept clear of the banner and bottom bar when centring on the walker.
 const BANNER_HEIGHT: f32 = 140.0;
 const BOTTOM_BAR_HEIGHT: f32 = 96.0;
+/// Between fixes the traveller is moved on along the route this often (see [`Reckoning`]).
+const RECKON_EVERY: Duration = Duration::from_millis(50);
+/// Moved on for at most this long after a fix: past it, the fixes have stopped coming (a tunnel,
+/// lost signal) and the banner's distances, only updated by fixes, would fall behind the arrow.
+const RECKON_MAX_S: f64 = 3.0;
+/// Slower than this (m/s) is standing: GPS speed jitters around zero at a standstill, which
+/// would creep the arrow on and pull it back at each fix.
+const RECKON_MIN_SPEED: f64 = 0.5;
+/// A new fix landing off where the arrow was carried to is caught up with over this long (about
+/// the time to the next fix), not jumped to…
+const CORRECTION_S: f64 = 1.0;
+/// …unless it's this far off (metres), which is jumped to.
+const CORRECTION_SNAP_M: f64 = 40.0;
 
 /// The trip being guided.
 #[derive(Clone, PartialEq)]
@@ -69,15 +125,152 @@ pub struct Session {
     pub rerouted_at: Option<f64>,
     /// The map keeps centring on the walker (until they pan it away).
     pub following: bool,
-    /// Where the latest centring left the map: a different centre means the user panned.
-    pub followed_to: Option<CursorPoint>,
+    /// The point the map turns about (see `MapRotation::pivot`), where the latest centring put
+    /// the traveller.
+    pub pivot: Option<(f32, f32)>,
+    /// The motion sensors' latest heading: where the phone faces.
+    pub device_heading: Option<f32>,
+    /// Degrees to add to the phone's heading for the vehicle's: a phone in a mount may not face
+    /// quite straight ahead. Learnt from the route's direction while driving straight (see
+    /// [`LEARN_MIN_SPEED`]); until then none — the phone is taken to face the way of travel, so
+    /// the map turns with it from the start, standing still included.
+    pub mount_offset: Option<f32>,
+    /// The traveller's speed, metres per second: the fix's measured one, else from their
+    /// progress along the route.
+    pub speed_mps: Option<f64>,
+    /// How far the compass is trusted (see `location::Heading::accuracy`), for the banner's
+    /// calibration hint.
+    pub compass: Option<HeadingAccuracy>,
+    /// What re-routes keep off.
+    pub options: RouteOptions,
+    /// Showing the whole remaining route (see [`NavigationController::toggle_overview`]):
+    /// `Some(moving)`, whether the traveller is on the move — it closes when they set off.
+    pub overview: Option<bool>,
+    /// Over the speed limit at the latest fix, and when it last chimed for it.
+    pub speeding: bool,
+    pub chimed_at: Option<f64>,
+    /// The map is in its night theme (see `theme::MapTheme`): the guidance goes dark too.
+    pub night: bool,
+    /// The instruction the guidance notification shows, by index.
+    pub notified: Option<usize>,
+    /// Stops still ahead, in order: re-routes go by them.
+    pub stops: Vec<Endpoint>,
+    /// Stops on the current route already reached (its [`ManeuverKind::Waypoint`]s passed).
+    pub stops_passed: usize,
+    /// The latest fix, `(lat, lon)`: where a re-route asked for by hand starts.
+    pub position: Option<(f64, f64)>,
+}
+
+impl Session {
+    /// The speed (km/h), the limit where the traveller is (driving, on the route), and whether
+    /// they're over it.
+    pub fn speed_status(&self) -> (Option<u32>, Option<u16>, bool) {
+        let kmh = self.speed_mps.map(|mps| (mps * 3.6).round() as u32);
+        let limit = match self.update {
+            Some(update)
+                if self.route.profile == Profile::Car && update.status == Status::OnRoute =>
+            {
+                self.route.speed_limit_at(update.along_m)
+            }
+            _ => None,
+        };
+        let over = matches!((kmh, limit), (Some(kmh), Some(limit))
+            if kmh > u32::from(limit) + SPEEDING_MARGIN_KMH);
+        (kmh, limit, over)
+    }
+
+    /// The text the guidance notification shows for instruction `index`.
+    fn notification(&self, index: usize) -> String {
+        if self.arrived {
+            return format!("You've arrived at {}", self.destination.name);
+        }
+        let maneuvers = &self.route.maneuvers;
+        maneuvers
+            .get(index.min(maneuvers.len().saturating_sub(1)))
+            .map(|maneuver| instruction_text(maneuver, &self.destination.name))
+            .unwrap_or_else(|| format!("To {}", self.destination.name))
+    }
+}
+
+/// Points the position arrow `bearing` degrees from north: heading-up, the map's own heading,
+/// so the arrow stays pointing up however the map turns.
+fn point_arrow(map: &mut MapController, bearing: f32) {
+    let location = *map.user_location.peek();
+    if let Some(mut location) = location {
+        location.bearing = Some(bearing);
+        map.set_user_location(Some(location));
+    }
+}
+
+/// Seconds since the Unix epoch.
+fn ui_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+/// `to - from` in degrees, the short way round: within ±180.
+fn angle_diff(from: f32, to: f32) -> f32 {
+    (to - from + 540.0).rem_euclid(360.0) - 180.0
+}
+
+/// Dead reckoning: the traveller carried on along the route at their speed between fixes, so the
+/// arrow, the map under it and the start of the route line glide instead of hopping once a
+/// second. On the route only; off it, the arrow sits on each fix.
+#[derive(Clone)]
+struct Reckoning {
+    route: Rc<Route>,
+    /// Metres along the route matched at the latest fix, and when (seconds since the epoch).
+    along: f64,
+    at: f64,
+    /// Metres per second carried on at.
+    speed_mps: f64,
+    /// Where the arrow was when the fix came, less where the fix put it: shrunk to nothing over
+    /// [`CORRECTION_S`], so the arrow eases onto the fix's track.
+    correction: f64,
+    /// Metres along the route last shown: the arrow doesn't go back (unless snapped).
+    shown: f64,
+    accuracy_m: Option<f32>,
+    insets: mobile::Insets,
+}
+
+impl Reckoning {
+    /// Metres along the route to show at `now`.
+    fn along_at(&self, now: f64) -> f64 {
+        let elapsed = (now - self.at).clamp(0.0, RECKON_MAX_S);
+        let left = (1.0 - elapsed / CORRECTION_S).max(0.0);
+        let total = *self.route.along.last().unwrap_or(&0.0);
+        (self.along + self.speed_mps * elapsed + self.correction * left)
+            .max(self.shown)
+            .min(total)
+    }
 }
 
 #[derive(Clone)]
 pub struct NavigationController {
     pub session: State<Option<Session>>,
     pub map: MapController,
+    /// The "along your route" panel open (fuel, chargers, car parks), if any.
+    pub panel: State<Option<along::AlongKind>>,
+    /// The fuel its prices are for: remembered.
+    pub fuel: State<along::Fuel>,
+    /// The next map tap adds a stop there (see [`Self::add_stop`]).
+    pub picking_stop: State<bool>,
     reroute: mpsc::UnboundedSender<(f64, f64)>,
+    /// Routes to fetch the speed limits of, for the trip under way.
+    limits: mpsc::UnboundedSender<Rc<Route>>,
+    /// Where the latest centring left the map: a different centre means the user panned. Not in
+    /// [`Session`]: dead reckoning re-centres 20 times a second, which mustn't re-render all that
+    /// reads the session.
+    followed_to: Rc<Cell<Option<CursorPoint>>>,
+    /// Carrying the traveller on between fixes, while on the route (see [`Reckoning`]).
+    reckoning: Rc<RefCell<Option<Reckoning>>>,
+    /// Wakes the dead reckoning task when reckoning starts.
+    reckon_wake: Rc<Notify>,
+    /// The heading the map is turned to (heading-up profiles), eased from fix to fix, dead
+    /// reckoning step to step, or sensor heading to sensor heading. Out of [`Session`] like
+    /// [`Self::followed_to`].
+    map_heading: Rc<Cell<Option<f32>>>,
 }
 
 impl PartialEq for NavigationController {
@@ -85,6 +278,13 @@ impl PartialEq for NavigationController {
         self.session == other.session
             && self.map == other.map
             && self.reroute.same_channel(&other.reroute)
+            && self.limits.same_channel(&other.limits)
+            && self.panel == other.panel
+            && self.fuel == other.fuel
+            && self.picking_stop == other.picking_stop
+            && Rc::ptr_eq(&self.followed_to, &other.followed_to)
+            && Rc::ptr_eq(&self.reckoning, &other.reckoning)
+            && Rc::ptr_eq(&self.map_heading, &other.map_heading)
     }
 }
 
@@ -101,26 +301,76 @@ impl NavigationController {
                 sender
             }
         });
-        Self {
+        let reckoning = use_hook(|| Rc::new(RefCell::new(None::<Reckoning>)));
+        let limits = use_hook({
+            let reckoning = reckoning.clone();
+            move || {
+                let (sender, receiver) = mpsc::unbounded_channel();
+                spawn(limits_task(receiver, session, reckoning));
+                sender
+            }
+        });
+        let controller = Self {
             session,
             map,
             reroute,
-        }
+            limits,
+            panel: use_state(|| None),
+            fuel: use_state(along::Fuel::load),
+            picking_stop: use_state(|| false),
+            followed_to: use_hook(|| Rc::new(Cell::new(None))),
+            reckoning,
+            reckon_wake: use_hook(|| Rc::new(Notify::new())),
+            map_heading: use_hook(|| Rc::new(Cell::new(None))),
+        };
+        use_hook({
+            let mut nav = controller.clone();
+            move || {
+                // Asleep while there's nothing to carry on (no trip, off the route, arrived).
+                spawn(async move {
+                    loop {
+                        if nav.reckoning.borrow().is_none() {
+                            nav.reckon_wake.notified().await;
+                        }
+                        background_delay(RECKON_EVERY).await;
+                        nav.reckon(ui_now());
+                    }
+                });
+            }
+        });
+        controller
     }
 
     pub fn is_active(&self) -> bool {
         self.session.read().is_some()
     }
 
-    /// Starts guiding `route` to `destination`: location on, screen kept awake.
-    pub fn start(&mut self, route: Route, destination: Endpoint) {
+    /// Starts guiding `route` to `destination`, re-routing with `options`: location on (kept
+    /// coming in the background), screen kept awake.
+    pub fn start(
+        &mut self,
+        route: Route,
+        destination: Endpoint,
+        stops: Vec<Endpoint>,
+        options: RouteOptions,
+    ) {
         location::set_tracking(true);
-        location::simulate_route(route.points.clone(), simulated_speed(route.profile));
+        // Driving, the map turns with the car's movement, not the phone's: a phone turned in
+        // its mount, or in a hand, would turn the map with it. No sensors needed.
+        location::set_heading_tracking(route.profile != Profile::Car);
+        location::simulate_route(route.points.clone(), simulated_speed(route.profile), true);
         keep_screen_on(true);
         haptic(Haptic::Toggle);
-        draw_remaining(&mut self.map, &route, 0.0);
+        draw_remaining(&mut self.map, &route, 0.0, None);
+        // Shops and cafés are noise at the wheel.
+        self.map.set_pois(route.profile == Profile::Walk);
+        let route = Rc::new(route);
+        let _ = self.limits.send(route.clone());
+        self.reckoning.replace(None);
+        self.followed_to.set(None);
+        self.map_heading.set(None);
         self.session.set(Some(Session {
-            route: Rc::new(route),
+            route,
             destination,
             progress: Progress::default(),
             update: None,
@@ -128,24 +378,93 @@ impl NavigationController {
             arrived: false,
             rerouted_at: None,
             following: true,
-            followed_to: None,
+            pivot: None,
+            device_heading: None,
+            mount_offset: None,
+            speed_mps: None,
+            compass: None,
+            options,
+            overview: None,
+            speeding: false,
+            chimed_at: None,
+            night: *self.map.night.peek(),
+            notified: None,
+            stops,
+            stops_passed: 0,
+            position: None,
         }));
+        if let Some(session) = self.session.peek().as_ref() {
+            set_guidance(Some(&session.notification(0)));
+        }
     }
 
-    /// Ends the walk. Location stays on: the dot is still useful, and the location control
-    /// turns it off.
+    /// Ends the trip: north back up, the arrow back to the location control's dot (on its next
+    /// fix). Location stays on: the dot is still useful, and the location control turns it off.
     pub fn stop(&mut self) {
         location::stop_simulation();
+        location::set_heading_tracking(false);
+        set_guidance(None);
         keep_screen_on(false);
         self.map.set_route_overlay(None);
+        self.map.set_rotation(None);
+        self.map.set_pois(true);
+        self.panel.set(None);
+        self.picking_stop.set(false);
+        self.map.set_user_location(None);
+        self.reckoning.replace(None);
+        self.followed_to.set(None);
+        self.map_heading.set(None);
         self.session.set(None);
     }
 
-    /// Centres on the walker again after they panned away.
+    /// Centres on the walker again after they panned away, or from the overview.
     pub fn recenter(&mut self) {
         if let Some(session) = self.session.write().as_mut() {
             session.following = true;
-            session.followed_to = None;
+            session.overview = None;
+            self.followed_to.set(None);
+        }
+    }
+
+    /// Shows the whole remaining route, north up — until toggled off (or the re-centre chip),
+    /// or until the traveller sets off: from standing, at once; already moving, after a stop.
+    /// Toggled off, following again.
+    pub fn toggle_overview(&mut self, insets: mobile::Insets) {
+        let mut guard = self.session.write();
+        let Some(trip) = guard.as_mut() else {
+            return;
+        };
+        if trip.overview.is_some() {
+            trip.overview = None;
+            trip.following = true;
+            self.followed_to.set(None);
+            return;
+        }
+        trip.following = false;
+        trip.overview = Some(moving(trip.route.profile, trip.speed_mps));
+        let along = trip.update.map_or(0.0, |update| update.along_m);
+        let remaining = stretch(&trip.route, along, *trip.route.along.last().unwrap_or(&0.0));
+        let bounds = remaining.iter().fold(None, |bounds, &(lon, lat)| {
+            let (x, y) = lonlat_to_world(lon, lat);
+            Some(match bounds {
+                None => ((x, y), (x, y)),
+                Some(((min_x, min_y), (max_x, max_y))) => {
+                    ((f64::min(min_x, x), f64::min(min_y, y)), (f64::max(max_x, x), f64::max(max_y, y)))
+                }
+            })
+        });
+        self.map.set_rotation(None);
+        if let Some(bounds) = bounds {
+            self.map.glide_to_world_bounds(
+                bounds,
+                Insets {
+                    top: insets.top + BANNER_HEIGHT + 24.0,
+                    bottom: insets.bottom + BOTTOM_BAR_HEIGHT + 24.0,
+                    left: 24.0,
+                    right: 24.0,
+                },
+                17.0,
+            );
         }
     }
 
@@ -157,8 +476,19 @@ impl NavigationController {
             let Some(walk) = guard.as_mut().filter(|walk| !walk.arrived) else {
                 return;
             };
-            let update = walk.progress.update(&walk.route, (fix.lon, fix.lat), now);
+            let course = fix
+                .bearing
+                .zip(fix.speed_mps)
+                .map(|(bearing, speed)| (bearing, f64::from(speed)));
+            let update = walk
+                .progress
+                .update_with_course(&walk.route, (fix.lon, fix.lat), now, course);
             walk.update = Some(update);
+            walk.position = Some((fix.lat, fix.lon));
+            walk.speed_mps = fix
+                .speed_mps
+                .map(f64::from)
+                .or((update.speed_mps > 0.0).then_some(update.speed_mps));
             match update.status {
                 Status::Arrived => {
                     walk.arrived = true;
@@ -169,35 +499,160 @@ impl NavigationController {
                 _ if update.advanced || update.warn => haptic(Haptic::Select),
                 _ => {}
             }
-            draw_remaining(&mut self.map, &walk.route, update.along_m);
+            // Stops reached drop off the list re-routes go by.
+            let passed = walk.route.maneuvers[..update.maneuver.min(walk.route.maneuvers.len())]
+                .iter()
+                .filter(|maneuver| maneuver.kind == ManeuverKind::Waypoint)
+                .count();
+            if passed > walk.stops_passed {
+                let reached = (passed - walk.stops_passed).min(walk.stops.len());
+                walk.stops.drain(..reached);
+                walk.stops_passed = passed;
+                haptic(Haptic::Toggle);
+            }
+            // The notification follows the instruction (a new text per instruction, not per fix).
+            let shown = if walk.arrived { usize::MAX } else { update.maneuver };
+            if walk.notified != Some(shown) {
+                walk.notified = Some(shown);
+                set_guidance(Some(&walk.notification(update.maneuver)));
+            }
+            // Speeding: a chime going over the limit, again while staying over, now and then.
+            let (_, _, over) = walk.speed_status();
+            if over
+                && (!walk.speeding
+                    || walk.chimed_at.is_none_or(|at| now - at >= CHIME_EVERY_S))
+            {
+                chime();
+                walk.chimed_at = Some(now);
+            }
+            walk.speeding = over;
+            // The guidance goes dark with the map (see `theme::use_map_theme`).
+            walk.night = *self.map.night.peek();
+            // Setting off closes the overview: back to following.
+            if let Some(was_moving) = walk.overview {
+                let now_moving = moving(walk.route.profile, walk.speed_mps);
+                if now_moving && !was_moving {
+                    walk.overview = None;
+                    walk.following = true;
+                    self.followed_to.set(None);
+                } else {
+                    walk.overview = Some(now_moving);
+                }
+            }
+            let route = walk.route.clone();
+            // On the route, carried on from here until the next fix; shown where the arrow
+            // already is, eased onto the fix's track (see `Reckoning`).
+            let shown_along = if update.status == Status::OnRoute {
+                let speed_mps = walk
+                    .speed_mps
+                    .filter(|speed| *speed >= RECKON_MIN_SPEED)
+                    .unwrap_or(0.0);
+                start_reckoning(
+                    &self.reckoning,
+                    &self.reckon_wake,
+                    &route,
+                    update.along_m,
+                    speed_mps,
+                    now,
+                    fix.accuracy_m,
+                    insets,
+                )
+            } else {
+                self.reckoning.replace(None);
+                update.along_m
+            };
+            draw_remaining(
+                &mut self.map,
+                &route,
+                shown_along,
+                (!walk.arrived).then_some(update.maneuver),
+            );
 
-            if walk.following {
-                let panned = walk
-                    .followed_to
-                    .is_some_and(|at| *self.map.center.peek() != at);
-                if panned {
+            // Where the traveller is: on the route, the matched point, heading along it (steadier
+            // than the fix's own); off it, the fix itself.
+            let on_route = update.status != Status::OffRoute;
+            let (position, heading) = if on_route {
+                (
+                    point_at(&route.points, &route.along, shown_along),
+                    Some(route_heading(&route, shown_along)),
+                )
+            } else {
+                ((fix.lon, fix.lat), fix.bearing)
+            };
+            // On foot the phone points where its holder looks: the arrow shows it, quicker
+            // than the route's or the fix's direction.
+            // Heading-up, it's the heading the map is turned to: the arrow points straight up.
+            let arrow_heading = match route.profile {
+                Profile::Walk => walk.device_heading.or(heading),
+                _ => self.map_heading.get().or(heading),
+            };
+            self.map.set_user_location(Some(
+                UserLocation::from_lonlat(position.0, position.1, fix.accuracy_m, arrow_heading)
+                    .navigating(),
+            ));
+
+            // Heading-up: how the mounted phone sits relative to the vehicle, measured where
+            // the route runs straight and the vehicle is surely moving along it.
+            if route.profile != Profile::Walk
+                && on_route
+                && update.speed_mps >= LEARN_MIN_SPEED
+                && let Some(device) = walk.device_heading
+            {
+                let behind = bearing(
+                    point_at(&route.points, &route.along, update.along_m - STRAIGHT_SPAN_M),
+                    point_at(&route.points, &route.along, update.along_m),
+                ) as f32;
+                let ahead = bearing(
+                    point_at(&route.points, &route.along, update.along_m),
+                    point_at(&route.points, &route.along, update.along_m + STRAIGHT_SPAN_M),
+                ) as f32;
+                if angle_diff(behind, ahead).abs() <= STRAIGHT_DEG {
+                    let measured = angle_diff(device, ahead);
+                    walk.mount_offset = Some(match walk.mount_offset {
+                        Some(offset) => offset + angle_diff(offset, measured) * OFFSET_LEARNING,
+                        None => measured,
+                    });
+                }
+            }
+            // With motion sensors, they turn the map (`on_heading`), not the fixes — except
+            // driving, where the car's movement does.
+            let sensor_turned = walk.device_heading.is_some() && route.profile != Profile::Car;
+
+            if walk.following && walk.overview.is_none() {
+                if panned(&self.map, &self.followed_to) {
                     walk.following = false;
                 } else {
                     let zoom = *self.map.zoom.peek();
-                    let first = walk.followed_to.is_none();
-                    let (zoom, (lon, lat)) = match walk.route.profile {
-                        Profile::Walk | Profile::Bike => (
-                            if first { zoom.max(FOLLOW_ZOOM) } else { zoom },
-                            (fix.lon, fix.lat),
-                        ),
-                        Profile::Car => drive_view(&walk.route, &update, (fix.lon, fix.lat), zoom),
+                    let first = self.followed_to.get().is_none();
+                    let zoom = match route.profile {
+                        Profile::Walk | Profile::Bike if first => zoom.max(FOLLOW_ZOOM),
+                        Profile::Walk | Profile::Bike => zoom,
+                        Profile::Car => {
+                            let next = route.maneuvers.get(update.maneuver);
+                            drive_zoom(update.speed_mps, update.to_next_m, next, zoom)
+                        }
                     };
-                    let point = lonlat_to_world(lon, lat);
-                    self.map.fit_world_bounds(
-                        (point, point),
-                        Insets {
-                            top: insets.top + BANNER_HEIGHT,
-                            bottom: insets.bottom + BOTTOM_BAR_HEIGHT,
-                            ..Insets::default()
-                        },
-                        zoom,
-                    );
-                    walk.followed_to = Some(*self.map.center.peek());
+                    let heading_up = route.profile != Profile::Walk;
+                    let pivot =
+                        centre_on(&mut self.map, &self.followed_to, position, zoom, heading_up, insets);
+                    walk.pivot = Some(pivot);
+                    if heading_up
+                        && !sensor_turned
+                        && let Some(target) = heading.or(self.map_heading.get())
+                    {
+                        let eased = match self.map_heading.get() {
+                            Some(from) => {
+                                (from + angle_diff(from, target) * HEADING_EASING).rem_euclid(360.0)
+                            }
+                            None => target,
+                        };
+                        self.map_heading.set(Some(eased));
+                        self.map.set_rotation(Some(MapRotation {
+                            bearing: eased,
+                            pivot,
+                        }));
+                        point_arrow(&mut self.map, eased);
+                    }
                 }
             }
             update.status == Status::OffRoute
@@ -205,6 +660,180 @@ impl NavigationController {
         if off_route {
             self.request_reroute((fix.lat, fix.lon), now);
         }
+    }
+
+    /// Between fixes (see [`RECKON_EVERY`]): moves the arrow on along the route, the route line's
+    /// start with it, and the map while following — at the zoom and turn the fixes and sensors
+    /// set. Only touches the session to read it, so nothing re-renders for it.
+    fn reckon(&mut self, now: f64) {
+        let Some((route, along, accuracy_m, insets)) = ({
+            let mut reckoning = self.reckoning.borrow_mut();
+            reckoning.as_mut().and_then(|reckoning| {
+                let along = reckoning.along_at(now);
+                // Standing, or done easing: nothing moves.
+                if (along - reckoning.shown).abs() < 0.01 {
+                    return None;
+                }
+                reckoning.shown = along;
+                Some((
+                    reckoning.route.clone(),
+                    along,
+                    reckoning.accuracy_m,
+                    reckoning.insets,
+                ))
+            })
+        }) else {
+            return;
+        };
+        let (maneuver, following, profile) = {
+            let session = self.session.peek();
+            let Some(trip) = session
+                .as_ref()
+                .filter(|trip| !trip.arrived && Rc::ptr_eq(&trip.route, &route))
+            else {
+                // Re-routed or ended meanwhile: the next fix starts over.
+                drop(session);
+                self.reckoning.replace(None);
+                return;
+            };
+            (
+                trip.update.map(|update| update.maneuver),
+                trip.following && trip.overview.is_none(),
+                trip.route.profile,
+            )
+        };
+        draw_remaining(&mut self.map, &route, along, maneuver);
+        let position = point_at(&route.points, &route.along, along);
+        // The arrow keeps the bearing the fixes and sensors gave it.
+        let bearing = self.map.user_location.peek().and_then(|location| location.bearing);
+        self.map.set_user_location(Some(
+            UserLocation::from_lonlat(position.0, position.1, accuracy_m, bearing).navigating(),
+        ));
+        // Panned away: left alone, and the next fix stops following.
+        if !following || panned(&self.map, &self.followed_to) {
+            return;
+        }
+        let zoom = *self.map.zoom.peek();
+        let pivot = centre_on(
+            &mut self.map,
+            &self.followed_to,
+            position,
+            zoom,
+            profile != Profile::Walk,
+            insets,
+        );
+        // Driving, the map turns as the car is carried round the route (see `on_heading`).
+        if profile == Profile::Car {
+            let target = route_heading(&route, along);
+            let eased = match self.map_heading.get() {
+                Some(from) => (from + angle_diff(from, target) * RECKON_EASING).rem_euclid(360.0),
+                None => target,
+            };
+            self.map_heading.set(Some(eased));
+            self.map.set_rotation(Some(MapRotation {
+                bearing: eased,
+                pivot,
+            }));
+            point_arrow(&mut self.map, eased);
+        }
+    }
+
+    /// Takes a motion-sensor heading (where the phone faces, degrees from true north): turns a
+    /// heading-up map with it, offset by how the phone sits in its mount, ~20 times a second
+    /// between the once-a-second fixes; on foot, points the position arrow.
+    pub(crate) fn on_heading(&mut self, heading: Heading) {
+        // Driving, the car's movement turns the map, not the phone (see `start`): ignored
+        // without touching the session, so nothing re-renders for it.
+        if self
+            .session
+            .peek()
+            .as_ref()
+            .is_none_or(|trip| trip.route.profile == Profile::Car)
+        {
+            return;
+        }
+        let mut guard = self.session.write();
+        let Some(trip) = guard.as_mut().filter(|trip| !trip.arrived) else {
+            return;
+        };
+        trip.compass = Some(heading.accuracy);
+        // An unreliable compass can be any way off: the fixes turn the map meanwhile.
+        if heading.accuracy == HeadingAccuracy::Unreliable {
+            trip.device_heading = None;
+            return;
+        }
+        let device = heading.degrees;
+        trip.device_heading = Some(device);
+        if trip.route.profile == Profile::Walk {
+            let location = *self.map.user_location.peek();
+            if let Some(mut location) = location {
+                location.bearing = Some(device);
+                self.map.set_user_location(Some(location));
+            }
+            return;
+        }
+        let Some(pivot) = trip.pivot else {
+            return;
+        };
+        let offset = trip.mount_offset.unwrap_or(0.0);
+        if !trip.following {
+            return;
+        }
+        let target = (device + offset).rem_euclid(360.0);
+        let eased = match self.map_heading.get() {
+            Some(from) => (from + angle_diff(from, target) * SENSOR_EASING).rem_euclid(360.0),
+            None => target,
+        };
+        self.map_heading.set(Some(eased));
+        self.map.set_rotation(Some(MapRotation {
+            bearing: eased,
+            pivot,
+        }));
+        point_arrow(&mut self.map, eased);
+    }
+
+    /// Goes by `stop` next (a fuel station, a charger picked on the way): re-routed through it at
+    /// once.
+    pub fn add_stop(&mut self, stop: Endpoint) {
+        let from = {
+            let mut guard = self.session.write();
+            let Some(trip) = guard.as_mut() else {
+                return;
+            };
+            trip.stops.insert(0, stop);
+            trip.position
+        };
+        self.panel.set(None);
+        self.picking_stop.set(false);
+        if let Some(from) = from {
+            self.reroute_now(from);
+        }
+    }
+
+    /// Heads for `destination` instead (a car park near the one set): re-routed at once.
+    pub fn set_destination(&mut self, destination: Endpoint) {
+        let from = {
+            let mut guard = self.session.write();
+            let Some(trip) = guard.as_mut() else {
+                return;
+            };
+            trip.destination = destination;
+            trip.notified = None;
+            trip.position
+        };
+        self.panel.set(None);
+        if let Some(from) = from {
+            self.reroute_now(from);
+        }
+    }
+
+    /// A new route from `from` now, however recently the last one came.
+    fn reroute_now(&mut self, from: (f64, f64)) {
+        if let Some(session) = self.session.write().as_mut() {
+            session.rerouting = true;
+            session.rerouted_at = Some(ui_now());
+        }
+        let _ = self.reroute.send(from);
     }
 
     /// Asks for a new route from `from` (`(lat, lon)`), unless one was asked for recently.
@@ -219,8 +848,96 @@ impl NavigationController {
         }
         session.rerouting = true;
         session.rerouted_at = Some(now);
+        log::info!("[navigation] off course, re-routing");
         let _ = self.reroute.send(from);
     }
+}
+
+/// The way `route` runs `along` metres along it: towards a point a little ahead, steadier than a
+/// fix's own course.
+fn route_heading(route: &Route, along: f64) -> f32 {
+    bearing(
+        point_at(&route.points, &route.along, along),
+        point_at(&route.points, &route.along, along + 25.0),
+    ) as f32
+}
+
+/// The map moved since the latest centring (`followed_to`): the user panned it.
+fn panned(map: &MapController, followed_to: &Cell<Option<CursorPoint>>) -> bool {
+    followed_to
+        .get()
+        .is_some_and(|at| *map.center.peek() != at)
+}
+
+/// Centres the map on `position` (`(lon, lat)`) at `zoom`, clear of the banner and bottom bar —
+/// heading-up, lower than the free map's middle, the road ahead above — and records it in
+/// `followed_to`. Returns where on screen the position sits: the point the map turns about.
+fn centre_on(
+    map: &mut MapController,
+    followed_to: &Cell<Option<CursorPoint>>,
+    position: (f64, f64),
+    zoom: f32,
+    heading_up: bool,
+    insets: mobile::Insets,
+) -> (f32, f32) {
+    let size = map.viewport_size.peek().size;
+    let top = insets.top + BANNER_HEIGHT;
+    let bottom = insets.bottom + BOTTOM_BAR_HEIGHT;
+    let drop = if heading_up {
+        2.0 * HEADING_UP_DROP * (size.height - top - bottom).max(0.0)
+    } else {
+        0.0
+    };
+    let point = lonlat_to_world(position.0, position.1);
+    map.fit_world_bounds(
+        (point, point),
+        Insets {
+            top: top + drop,
+            bottom,
+            ..Insets::default()
+        },
+        zoom,
+    );
+    followed_to.set(Some(*map.center.peek()));
+    (
+        size.width / 2.0,
+        top + drop + (size.height - top - drop - bottom).max(0.0) / 2.0,
+    )
+}
+
+/// Carries the traveller on from `along` metres on `route`, matched by a fix at `now`, at
+/// `speed_mps`, and wakes the dead reckoning task. Returns where to show them now: where the
+/// arrow already was, if it was being carried along this route and isn't too far off.
+#[allow(clippy::too_many_arguments)]
+fn start_reckoning(
+    reckoning: &RefCell<Option<Reckoning>>,
+    wake: &Notify,
+    route: &Rc<Route>,
+    along: f64,
+    speed_mps: f64,
+    now: f64,
+    accuracy_m: Option<f32>,
+    insets: mobile::Insets,
+) -> f64 {
+    let mut reckoning = reckoning.borrow_mut();
+    let shown = reckoning
+        .as_ref()
+        .filter(|reckoning| Rc::ptr_eq(&reckoning.route, route))
+        .map(|reckoning| reckoning.along_at(now))
+        .filter(|shown| (shown - along).abs() <= CORRECTION_SNAP_M)
+        .unwrap_or(along);
+    *reckoning = Some(Reckoning {
+        route: route.clone(),
+        along,
+        at: now,
+        speed_mps,
+        correction: shown - along,
+        shown,
+        accuracy_m,
+        insets,
+    });
+    wake.notify_one();
+    shown
 }
 
 /// Fetches each re-route asked for, and swaps it in (or gives up quietly, trying again later).
@@ -230,14 +947,22 @@ async fn reroute_task(
     mut map: MapController,
 ) {
     while let Some(from) = requests.recv().await {
-        let Some((destination, profile)) = session
+        let Some((destination, profile, options, stops)) = session
             .peek()
             .as_ref()
-            .map(|s| (s.destination.clone(), s.route.profile))
+            .map(|s| (s.destination.clone(), s.route.profile, s.options, s.stops.clone()))
         else {
             continue;
         };
-        let result = fetch_route(profile, from, (destination.lat, destination.lon)).await;
+        let stops: Vec<(String, (f64, f64))> = stops
+            .iter()
+            .map(|stop| (stop.name.clone(), (stop.lat, stop.lon)))
+            .collect();
+        let waypoints = Waypoints::new(from, &stops, (destination.lat, destination.lon));
+        let result = match fetch_route(profile, waypoints, options).await {
+            Ok(route) => Ok(with_speed_limits(route).await),
+            Err(err) => Err(err),
+        };
         let mut current = session.write();
         // Ended meanwhile, or another walk started.
         let Some(walk) = current
@@ -249,35 +974,61 @@ async fn reroute_task(
         walk.rerouting = false;
         match result {
             Ok(route) => {
-                draw_remaining(&mut map, &route, 0.0);
+                log::info!(
+                    "[navigation] re-routed: {:.0} m, {:?}",
+                    route.distance_m,
+                    route.source
+                );
+                // The simulated traveller follows the new route, as a real one would.
+                location::simulate_route(route.points.clone(), simulated_speed(profile), false);
+                draw_remaining(&mut map, &route, 0.0, None);
                 walk.route = Rc::new(route);
                 walk.progress = Progress::default();
                 walk.update = None;
+                // The new route only has the stops still ahead.
+                walk.stops_passed = 0;
             }
             Err(err) => log::warn!("[navigation] re-route failed: {err:?}"),
         }
     }
 }
 
-/// Where the map follows a car to: the zoom for its speed (kept unless it's moved
-/// [`DRIVE_ZOOM_STEP`] off), and a point a few seconds ahead of it along the route — while on
-/// the route; off it, the car itself.
-fn drive_view(route: &Route, update: &Update, fix: (f64, f64), zoom: f32) -> (f32, (f64, f64)) {
-    let fast = ((update.speed_mps - DRIVE_SLOW_MPS) / (DRIVE_FAST_MPS - DRIVE_SLOW_MPS))
-        .clamp(0.0, 1.0) as f32;
-    let target = DRIVE_ZOOM_SLOW + (DRIVE_ZOOM_FAST - DRIVE_ZOOM_SLOW) * fast;
-    let zoom = if (zoom - target).abs() >= DRIVE_ZOOM_STEP {
+/// The zoom to follow a car at: out with its speed, in again approaching a turn (`next`, in
+/// `to_next_m`) so the junction's shape shows — not for staying on (keeping to a lane,
+/// merging), where the road ahead matters more. `zoom` is kept unless it's
+/// [`DRIVE_ZOOM_STEP`] off.
+fn drive_zoom(
+    speed_mps: f64,
+    to_next_m: f64,
+    next: Option<&maneuvers::Maneuver>,
+    zoom: f32,
+) -> f32 {
+    let fast = ((speed_mps - DRIVE_SLOW_MPS) / (DRIVE_FAST_MPS - DRIVE_SLOW_MPS)).clamp(0.0, 1.0)
+        as f32;
+    let by_speed = DRIVE_ZOOM_SLOW + (DRIVE_ZOOM_FAST - DRIVE_ZOOM_SLOW) * fast;
+    let turning = next.is_some_and(|maneuver| {
+        !matches!(
+            maneuver.kind,
+            ManeuverKind::Depart
+                | ManeuverKind::Arrive
+                | ManeuverKind::Continue
+                | ManeuverKind::KeepLeft
+                | ManeuverKind::KeepRight
+                | ManeuverKind::Merge
+        )
+    });
+    let target = if turning && to_next_m < APPROACH_FROM_M {
+        let near = ((APPROACH_FROM_M - to_next_m) / (APPROACH_FROM_M - APPROACH_NEAR_M))
+            .clamp(0.0, 1.0) as f32;
+        by_speed.max(by_speed + (APPROACH_ZOOM - by_speed) * near)
+    } else {
+        by_speed
+    };
+    if (zoom - target).abs() >= DRIVE_ZOOM_STEP {
         target
     } else {
         zoom
-    };
-    let center = if update.status == Status::OnRoute {
-        let ahead = (update.speed_mps * LOOK_AHEAD_S).min(LOOK_AHEAD_MAX_M);
-        point_at(&route.points, &route.along, update.along_m + ahead)
-    } else {
-        fix
-    };
-    (zoom, center)
+    }
 }
 
 /// The speed the desktop simulation travels a `profile` route at, metres per second.
@@ -290,24 +1041,87 @@ fn simulated_speed(profile: Profile) -> f64 {
     }
 }
 
-/// Draws what's left of `route` from `along` metres on.
-fn draw_remaining(map: &mut MapController, route: &Route, along: f64) {
-    let start = point_at(&route.points, &route.along, along);
-    let first_ahead = route.along.partition_point(|distance| *distance <= along);
-    let remaining: Vec<(f64, f64)> = std::iter::once(start)
-        .chain(
-            route.points[first_ahead.min(route.points.len())..]
-                .iter()
-                .copied(),
-        )
-        .collect();
+/// Metres of route the turn arrow covers before and after an instruction, by profile.
+fn arrow_span(profile: Profile) -> (f64, f64) {
+    match profile {
+        Profile::Walk => (18.0, 12.0),
+        Profile::Bike => (30.0, 20.0),
+        Profile::Car => (60.0, 35.0),
+    }
+}
+
+/// The stretch of `route` from `from` to `to` metres along it.
+fn stretch(route: &Route, from: f64, to: f64) -> Vec<(f64, f64)> {
+    let first = route.along.partition_point(|distance| *distance <= from);
+    let last = route.along.partition_point(|distance| *distance < to);
+    std::iter::once(point_at(&route.points, &route.along, from))
+        .chain(route.points[first.min(last)..last].iter().copied())
+        .chain(std::iter::once(point_at(&route.points, &route.along, to)))
+        .collect()
+}
+
+/// Fetches the speed limits of each route sent (a trip just started), and puts them on the
+/// trip's route if it's still that one.
+async fn limits_task(
+    mut requests: mpsc::UnboundedReceiver<Rc<Route>>,
+    mut session: State<Option<Session>>,
+    reckoning: Rc<RefCell<Option<Reckoning>>>,
+) {
+    while let Some(route) = requests.recv().await {
+        if route.profile != Profile::Car || !route.speed_limits.is_empty() {
+            continue;
+        }
+        let with_limits = with_speed_limits((*route).clone()).await;
+        if with_limits.speed_limits.is_empty() {
+            continue;
+        }
+        let mut current = session.write();
+        if let Some(trip) = current
+            .as_mut()
+            .filter(|trip| Rc::ptr_eq(&trip.route, &route))
+        {
+            trip.route = Rc::new(with_limits);
+            // The same route: carrying on along it goes on.
+            if let Some(reckoning) = reckoning
+                .borrow_mut()
+                .as_mut()
+                .filter(|reckoning| Rc::ptr_eq(&reckoning.route, &route))
+            {
+                reckoning.route = trip.route.clone();
+            }
+        }
+    }
+}
+
+/// Draws what's left of `route` from `along` metres on, and an arrow through the turn of
+/// instruction `next` (its index in the route's maneuvers) — none for setting off or arriving.
+fn draw_remaining(map: &mut MapController, route: &Route, along: f64, next: Option<usize>) {
+    let total = *route.along.last().unwrap_or(&0.0);
+    let mut paths = vec![OverlayPath::from_lonlat(
+        &stretch(route, along, total),
+        ROUTE_COLOR,
+        6.0,
+        false,
+    )];
+    if let Some(maneuver) = next.and_then(|index| route.maneuvers.get(index))
+        && !matches!(maneuver.kind, ManeuverKind::Depart | ManeuverKind::Arrive)
+    {
+        let at = route.along_at(maneuver);
+        let (before, after) = arrow_span(route.profile);
+        let from = (at - before).max(along);
+        let to = (at + after).min(total);
+        if to - from > 1.0 {
+            paths.push(
+                OverlayPath::from_lonlat(&stretch(route, from, to), ARROW_CASING, 7.0, false)
+                    .as_arrow(),
+            );
+        }
+    }
     map.set_route_overlay(Some(RouteOverlay {
-        paths: vec![OverlayPath::from_lonlat(
-            &remaining,
-            ROUTE_COLOR,
-            6.0,
-            false,
-        )],
+        paths,
         stops: Vec::new(),
     }));
 }
+
+/// The turn arrow's outline: a deeper blue than the route under it.
+const ARROW_CASING: Color = Color::from_rgb(13, 71, 161);

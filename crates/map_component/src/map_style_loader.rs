@@ -7,6 +7,9 @@ use super::util::tiles::{fetch_text_cached, invalidate_text_cache};
 /// The map's style JSON. Its own `sources`/`sprite` fields (not any hardcoded URL here) drive
 /// which tile source and sprite sheet get fetched — see [`resolve_style`].
 const STYLE_URL: &str = "https://openmaptiles.geo.data.gouv.fr/styles/osm-bright/style.json";
+/// The dark style night mode draws (see `MapController::night`): same tiles and schema.
+pub const NIGHT_STYLE_URL: &str =
+    "https://openmaptiles.geo.data.gouv.fr/styles/dark-matter/style.json";
 
 /// The app's own tiles (`tools/tiles`): the OpenMapTiles schema the style expects plus the
 /// `transit_lines` and `poi_details` layers. France only.
@@ -21,19 +24,24 @@ const TILE_URL_ENV: &str = "RUSTY_MAP_TILE_URL";
 /// that fails to parse is deleted and refetched once — a corrupt cache file must not permanently
 /// pin the fallback style.
 pub async fn load_style() -> StyleSpec {
-    match fetch_text_cached(STYLE_URL.to_string()).await {
+    load_style_at(STYLE_URL).await
+}
+
+/// [`load_style`] for the style at `url`.
+pub async fn load_style_at(url: &str) -> StyleSpec {
+    match fetch_text_cached(url.to_string()).await {
         Ok(json) => match style::parser::parse_style(&json) {
             Ok(parsed) => {
-                log::info!("[style] loaded {STYLE_URL}");
+                log::info!("[style] loaded {url}");
                 return resolve_style(parsed).await;
             }
             Err(err) => {
                 log::warn!("[style] cached parse failed ({err}), invalidating and refetching");
-                invalidate_text_cache(STYLE_URL.to_string()).await;
-                if let Ok(json) = fetch_text_cached(STYLE_URL.to_string()).await
+                invalidate_text_cache(url.to_string()).await;
+                if let Ok(json) = fetch_text_cached(url.to_string()).await
                     && let Ok(parsed) = style::parser::parse_style(&json)
                 {
-                    log::info!("[style] loaded {STYLE_URL} after cache invalidation");
+                    log::info!("[style] loaded {url} after cache invalidation");
                     return resolve_style(parsed).await;
                 }
                 log::warn!("[style] refetch failed too, using default");

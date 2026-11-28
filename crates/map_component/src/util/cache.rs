@@ -25,7 +25,7 @@ use super::{
         FetchError, TileKey, fetch_tile, rasterize_cell_in_background,
         rasterize_zoom_dependent_in_background,
     },
-    viewport::{MAX_FALLBACK_LEVELS, Viewport},
+    viewport::{MAX_FALLBACK_LEVELS, MapRotation, Viewport},
 };
 
 /// Cap on the number of decoded tiles kept in memory, so panning across a large area doesn't
@@ -163,6 +163,9 @@ pub struct ZoomDepCacheData {
     /// for the view it was requested at — mid-zoom that one is a few buckets off already, and
     /// nothing would bake the tile for where the zoom ended until the next input event.
     latest_view: Cell<Option<(CursorPoint, f32, Size2D)>>,
+    /// The map's turn (see `MapController::rotation`), mirrored here by `MapComponent` so the
+    /// tiles and cells fetched and baked cover the corners a turned screen shows.
+    pub rotation: Cell<Option<MapRotation>>,
     /// Poked by the paint loop when a visible tile or bake is missing or stale for the current
     /// view (evicted from its LRU, or a fetch/bake that never started) — it can't `spawn` one
     /// itself. `MapComponent` waits on it and calls `ensure_view` again.
@@ -203,6 +206,7 @@ pub fn new_zoom_dep_cache() -> ZoomDepCache {
         wanted_bucket: Arc::new(AtomicI32::new(i32::MIN)),
         generation: Cell::new(0),
         latest_view: Cell::new(None),
+        rotation: Cell::new(None),
         rebake: Rc::new(tokio::sync::Notify::new()),
     })
 }
@@ -223,23 +227,23 @@ pub fn cell_level(tile_px: f32) -> Option<u32> {
 }
 
 /// Cells of a `2^level` grid over a tile drawn at `(screen_x, screen_y)` with side `tile_px`
-/// that intersect the `viewport_size` screen.
+/// that intersect `area`, the map-space box on screen (see `Viewport::map_area`).
 pub fn visible_cells(
     screen_x: f32,
     screen_y: f32,
     tile_px: f32,
     level: u32,
-    viewport_size: Size2D,
+    (min_x, min_y, max_x, max_y): (f32, f32, f32, f32),
 ) -> impl Iterator<Item = (u32, u32)> {
     let n = 1u32 << level;
     let cell = tile_px / n as f32;
-    let range = |origin: f32, extent: f32| {
-        let first = ((-origin / cell).floor().max(0.0) as u32).min(n);
-        let last = (((extent - origin) / cell).ceil().max(0.0) as u32).min(n);
+    let range = |origin: f32, low: f32, high: f32| {
+        let first = (((low - origin) / cell).floor().max(0.0) as u32).min(n);
+        let last = (((high - origin) / cell).ceil().max(0.0) as u32).min(n);
         first..last
     };
-    let ys = range(screen_y, viewport_size.height);
-    range(screen_x, viewport_size.width).flat_map(move |cx| ys.clone().map(move |cy| (cx, cy)))
+    let ys = range(screen_y, min_y, max_y);
+    range(screen_x, min_x, max_x).flat_map(move |cx| ys.clone().map(move |cy| (cx, cy)))
 }
 
 /// Everything a view change needs, from an input handler (never the paint closure — `spawn()`
@@ -289,7 +293,8 @@ fn ensure_tile_bakes(
     style: &Arc<StyleSpec>,
     platform: &PlatformWindow,
 ) {
-    let viewport = Viewport::new(center, zoom, style.max_real_zoom);
+    let viewport =
+        Viewport::new(center, zoom, style.max_real_zoom).rotated(zoom_dep_cache.rotation.get());
     let (tile_x_min, tile_x_max, tile_y_min, tile_y_max) = viewport.tile_range(viewport_size);
     zoom_dep_cache
         .wanted_bucket
@@ -369,7 +374,8 @@ fn bake_tile(
         .ceil()
         .clamp(1.0, 2.0 * CELL_MAX_PX) as i32;
     let (screen_x, screen_y) = viewport.screen_pos(viewport.view_tile_x(key.1), key.2 as i64);
-    for (cx, cy) in visible_cells(screen_x, screen_y, viewport.tile_px, level, viewport_size) {
+    let area = viewport.map_area(viewport_size);
+    for (cx, cy) in visible_cells(screen_x, screen_y, viewport.tile_px, level, area) {
         ensure_cell_baked_one(
             (key, bucket, level, cx, cy),
             tile,
@@ -622,7 +628,8 @@ fn ensure_tiles_fetched(
     style: &Arc<StyleSpec>,
     platform: &PlatformWindow,
 ) {
-    let viewport = Viewport::new(center, zoom, style.max_real_zoom);
+    let viewport =
+        Viewport::new(center, zoom, style.max_real_zoom).rotated(zoom_dep_cache.rotation.get());
     let (tile_x_min, tile_x_max, tile_y_min, tile_y_max) = viewport.tile_range(viewport_size);
     fit_caches_to_screen(
         tile_cache,
@@ -764,7 +771,8 @@ fn fetch_tile_if_new(
                         .latest_view
                         .get()
                         .unwrap_or((center, zoom, viewport_size));
-                let viewport = Viewport::new(center, zoom, style.max_real_zoom);
+                let viewport = Viewport::new(center, zoom, style.max_real_zoom)
+                    .rotated(zoom_dep_cache.rotation.get());
                 // The view's level, and the one coarser a zoom-out lands on (deeper stand-ins
                 // and finer leftovers make do with `CompiledTile::lines`).
                 if matches!(viewport.zoom_z.checked_sub(key.0), Some(0 | 1)) {

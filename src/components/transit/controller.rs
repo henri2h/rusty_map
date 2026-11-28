@@ -20,6 +20,8 @@ const ENDPOINTS_LAYER: u64 = 0x7472_6970; // "trip"
 /// Colors of the planner's start and destination, as on its fields.
 pub(crate) const START_COLOR: Color = Color::from_rgb(24, 128, 56);
 pub(crate) const END_COLOR: Color = Color::from_rgb(217, 48, 37);
+/// A stop on the way (see [`TransitController::stops`]).
+pub(crate) const STOP_COLOR: Color = Color::from_rgb(242, 153, 0);
 
 /// One end of a planned journey.
 #[derive(Clone, PartialEq)]
@@ -29,10 +31,31 @@ pub struct Endpoint {
     pub lon: f64,
 }
 
+/// What an endpoint at the device's position is called (see [`Endpoint::here`]).
+pub const YOUR_LOCATION: &str = "Your location";
+
+impl Endpoint {
+    /// The device's position, at `fix`.
+    pub fn here(fix: crate::location::Fix) -> Self {
+        Self {
+            name: YOUR_LOCATION.to_string(),
+            lat: fix.lat,
+            lon: fix.lon,
+        }
+    }
+
+    /// Whether this is the device's position (see [`Self::here`]).
+    pub fn is_here(&self) -> bool {
+        self.name == YOUR_LOCATION
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     From,
     To,
+    /// The stop at this index (see [`TransitController::stops`]).
+    Stop(usize),
 }
 
 #[derive(Clone, PartialEq)]
@@ -102,6 +125,8 @@ pub struct TransitController {
     pub planner_open: State<bool>,
     pub from: State<Option<Endpoint>>,
     pub to: State<Option<Endpoint>>,
+    /// Stops on the way, in order (walking, cycling, driving); `None` for one still to fill.
+    pub stops: State<Vec<Option<Endpoint>>>,
     /// The field a search or map pick fills.
     pub active_field: State<Field>,
     /// Waiting for a map tap to set the active field (crosshair cursor, banner over the map).
@@ -114,6 +139,11 @@ pub struct TransitController {
     /// list (see `planner::Itineraries`).
     pub trip_open: State<bool>,
     pub mode: State<TravelMode>,
+    /// The planner opened for a destination before the device had a fix: the start becomes its
+    /// position once one comes (see [`Self::start_here`]), unless set otherwise meanwhile.
+    pub start_awaits_location: State<bool>,
+    /// What driving routes keep off (tolls, motorways, ferries): remembered between trips.
+    pub route_options: State<crate::components::navigation::route::RouteOptions>,
     /// The map, to draw and frame trips/journeys on it.
     pub map: MapController,
 }
@@ -126,8 +156,11 @@ impl TransitController {
             planner_open: use_state(|| false),
             from: use_state(|| None),
             to: use_state(|| None),
+            stops: use_state(Vec::new),
             active_field: use_state(|| Field::From),
             picking: use_state(|| false),
+            start_awaits_location: use_state(|| false),
+            route_options: use_state(crate::components::navigation::route::RouteOptions::load),
             when: use_state(When::default),
             trip_open: use_state(|| false),
             mode: use_state(TravelMode::default),
@@ -196,14 +229,48 @@ impl TransitController {
         }
     }
 
-    /// Opens the planner, heading to `to` when given (a place's "Directions" button).
+    /// Opens the planner, heading to `to` when given (a place's "Directions" button): from the
+    /// device's position, the usual start — at once when it's known, else as soon as a fix
+    /// comes (location is turned on for it).
     pub fn open_planner(&mut self, to: Option<Endpoint>) {
         self.close_view();
+        let heading_somewhere = to.is_some();
         self.to.set(to);
+        self.stops.set(Vec::new());
         self.planner_open.set(true);
+        self.start_awaits_location.set(false);
+        if heading_somewhere {
+            if let Some(fix) = crate::location::current_fix() {
+                self.from.set(Some(Endpoint::here(fix)));
+                self.endpoints_changed();
+                return;
+            }
+            if crate::location::AVAILABLE {
+                crate::location::set_tracking(true);
+                self.start_awaits_location.set(true);
+            }
+        }
         self.endpoints_changed();
-        // The start is still unknown: invite picking it right away.
+        // The start is still unknown: invite picking it right away (a fix, if one comes first,
+        // fills it instead).
         self.start_picking(Field::From);
+    }
+
+    /// The awaited fix (see [`Self::start_awaits_location`]) came: it's the start, unless the
+    /// user chose one meanwhile.
+    pub fn start_here(&mut self, fix: crate::location::Fix) {
+        if !*self.start_awaits_location.peek() {
+            return;
+        }
+        self.start_awaits_location.set(false);
+        if !*self.planner_open.peek() || self.from.peek().is_some() {
+            return;
+        }
+        if *self.active_field.peek() == Field::From {
+            self.stop_picking();
+        }
+        self.from.set(Some(Endpoint::here(fix)));
+        self.endpoints_changed();
     }
 
     /// Enters map-picking mode for `field`.
@@ -225,8 +292,41 @@ impl TransitController {
         self.planner_open.set(false);
         self.from.set(None);
         self.to.set(None);
+        self.stops.set(Vec::new());
         self.endpoints_changed();
         self.map.set_route_overlay(None);
+    }
+
+    /// A new, empty stop before the destination, its field active (searched for, or picked on
+    /// the map).
+    pub fn add_stop(&mut self) {
+        let index = self.stops.peek().len();
+        self.stops.write().push(None);
+        self.active_field.set(Field::Stop(index));
+        self.start_picking(Field::Stop(index));
+    }
+
+    /// Drops the stop at `index`.
+    pub fn remove_stop(&mut self, index: usize) {
+        if index >= self.stops.peek().len() {
+            return;
+        }
+        self.stops.write().remove(index);
+        let current = *self.active_field.peek();
+        if let Field::Stop(active) = current {
+            if active == index {
+                self.stop_picking();
+                self.active_field.set(Field::To);
+            } else if active > index {
+                self.active_field.set(Field::Stop(active - 1));
+            }
+        }
+        self.endpoints_changed();
+    }
+
+    /// The stops filled in, in order.
+    pub fn filled_stops(&self) -> Vec<Endpoint> {
+        self.stops.peek().iter().flatten().cloned().collect()
     }
 
     /// Fills the active field (a map tap or picked place while planning), then moves on to the
@@ -234,22 +334,37 @@ impl TransitController {
     /// leaves picking mode.
     pub fn set_endpoint(&mut self, endpoint: Endpoint) {
         let field = *self.active_field.peek();
+        if field == Field::From {
+            // Chosen by hand: no fix overrides it.
+            self.start_awaits_location.set(false);
+        }
         match field {
             Field::From => self.from.set(Some(endpoint)),
             Field::To => self.to.set(Some(endpoint)),
+            Field::Stop(index) => {
+                if let Some(stop) = self.stops.write().get_mut(index) {
+                    *stop = Some(endpoint);
+                }
+            }
         }
         self.endpoints_changed();
-        let other_empty = match field {
-            Field::From => self.to.peek().is_none(),
-            Field::To => self.from.peek().is_none(),
+        let next_empty = match field {
+            Field::From => self.to.peek().is_none().then_some(Field::To),
+            Field::To => self.from.peek().is_none().then_some(Field::From),
+            // A stop filled: on to whichever end is still empty, if one is.
+            Field::Stop(_) => {
+                if self.to.peek().is_none() {
+                    Some(Field::To)
+                } else if self.from.peek().is_none() {
+                    Some(Field::From)
+                } else {
+                    None
+                }
+            }
         };
-        if other_empty {
-            self.active_field.set(match field {
-                Field::From => Field::To,
-                Field::To => Field::From,
-            });
-        } else {
-            self.stop_picking();
+        match next_empty {
+            Some(next) => self.active_field.set(next),
+            None => self.stop_picking(),
         }
     }
 
@@ -258,6 +373,8 @@ impl TransitController {
         let to = self.to.peek().clone();
         self.from.set(to);
         self.to.set(from);
+        // The way back passes them the other way round.
+        self.stops.write().reverse();
         self.endpoints_changed();
     }
 
@@ -339,11 +456,18 @@ impl TransitController {
                 )
             })
         };
+        let stops = self.stops.peek().clone();
         let items: Vec<MapItem> = [
             dot(&self.from.peek(), 0, START_COLOR),
             dot(&self.to.peek(), 1, END_COLOR),
         ]
         .into_iter()
+        .chain(
+            stops
+                .iter()
+                .enumerate()
+                .map(|(index, stop)| dot(stop, 2 + index as u64, STOP_COLOR)),
+        )
         .flatten()
         .collect();
         if items.is_empty() {

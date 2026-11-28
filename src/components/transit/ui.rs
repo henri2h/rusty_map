@@ -1,6 +1,7 @@
 //! Building blocks shared by the transit drawer views: line badges, icons, status lines and
 //! French clock times.
 
+use crate::components::theme;
 use crate::mobile::{TOUCH, is_compact, text_size};
 use bytes::Bytes;
 use freya::{icons::lucide, prelude::*};
@@ -9,12 +10,8 @@ use map_component::{Insets, MapController, RouteOverlay};
 
 use super::api::{self, Mode};
 
-pub const TEXT: Color = Color::from_rgb(32, 33, 36);
-pub const TEXT_MUTED: Color = Color::from_rgb(95, 99, 104);
-pub const TEXT_FAINT: Color = Color::from_rgb(140, 144, 150);
 pub const LATE: Color = Color::from_rgb(197, 34, 31);
 pub const LIVE: Color = Color::from_rgb(24, 128, 56);
-pub const DIVIDER: Color = Color::from_rgb(232, 234, 237);
 pub const BADGE_FALLBACK: Color = Color::from_rgb(95, 99, 104);
 pub const LINK: Color = Color::from_rgb(26, 115, 232);
 
@@ -36,7 +33,7 @@ pub fn status_line(leading: Element, text: &str) -> Element {
             label()
                 .text(text.to_string())
                 .font_size(text_size(12.0))
-                .color(TEXT_MUTED),
+                .color(theme::text_muted()),
         )
         .into_element()
 }
@@ -218,13 +215,13 @@ pub fn section_title(svg: Bytes, text: &str) -> Element {
         .cross_align(Alignment::Center)
         .spacing(8.0)
         .margin((8.0f32, 0.0f32, 6.0f32, 0.0f32))
-        .child(icon(svg, TEXT_MUTED, 16.0))
+        .child(icon(svg, theme::text_muted(), 16.0))
         .child(
             label()
                 .text(text.to_string())
                 .font_size(text_size(13.0))
                 .font_weight(FontWeight::BOLD)
-                .color(TEXT),
+                .color(theme::text()),
         )
         .into_element()
 }
@@ -233,7 +230,7 @@ pub fn divider() -> Element {
     rect()
         .width(Size::fill())
         .height(Size::px(1.0))
-        .background(DIVIDER)
+        .background(theme::divider())
         .into_element()
 }
 

@@ -1,6 +1,7 @@
 //! Drawer section for a tapped fast charger: each charge point's live state and price, from
 //! QualiCharge's per-station endpoint, refreshed while shown.
 
+use crate::components::theme;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use freya::{icons::lucide, prelude::*};
@@ -14,10 +15,6 @@ use crate::components::{place::section_key, transit::days_from_civil};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
 
-const TEXT: Color = Color::from_rgb(32, 33, 36);
-const TEXT_MUTED: Color = Color::from_rgb(95, 99, 104);
-const TEXT_FAINT: Color = Color::from_rgb(140, 144, 150);
-const DIVIDER: Color = Color::from_rgb(232, 234, 237);
 const LINK: Color = Color::from_rgb(26, 115, 232);
 
 #[derive(Clone, PartialEq)]
@@ -38,6 +35,7 @@ pub struct ChargerLive {
 
 impl Component for ChargerLive {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let state = use_state(|| Load::Loading);
         let platform = use_hook(|| Platform::get().current_window());
 
@@ -83,11 +81,11 @@ impl Component for ChargerLive {
                 "Loading live availability…",
             )),
             Load::Unknown => body.push(status(
-                icon(lucide::circle_alert(), TEXT_FAINT, 16.0).into_element(),
+                icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
                 "No live details for this station",
             )),
             Load::Failed => body.push(status(
-                icon(lucide::circle_alert(), TEXT_FAINT, 16.0).into_element(),
+                icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
                 "Couldn't load live availability",
             )),
             Load::Ready(detail) => {
@@ -111,7 +109,7 @@ impl Component for ChargerLive {
                             rect()
                                 .width(Size::fill())
                                 .height(Size::px(1.0))
-                                .background(DIVIDER)
+                                .background(theme::divider())
                                 .into_element(),
                         );
                     }
@@ -126,7 +124,7 @@ impl Component for ChargerLive {
                         label()
                             .text(value.clone())
                             .font_size(12.0)
-                            .color(TEXT_MUTED)
+                            .color(theme::text_muted())
                             .width(Size::fill())
                             .margin((4.0f32, 0.0f32, 0.0f32, 0.0f32))
                             .into_element(),
@@ -142,7 +140,7 @@ impl Component for ChargerLive {
             .corner_radius(10.0f32)
             .border(
                 Border::new()
-                    .fill(DIVIDER)
+                    .fill(theme::divider())
                     .width(1.0)
                     .alignment(BorderAlignment::Inner),
             )
@@ -153,13 +151,13 @@ impl Component for ChargerLive {
                     .cross_align(Alignment::Center)
                     .spacing(8.0)
                     .margin((0.0f32, 0.0f32, 6.0f32, 0.0f32))
-                    .child(icon(lucide::zap(), TEXT_MUTED, 16.0))
+                    .child(icon(lucide::zap(), theme::text_muted(), 16.0))
                     .child(
                         label()
                             .text("Live availability")
                             .font_size(13.0)
                             .font_weight(FontWeight::BOLD)
-                            .color(TEXT),
+                            .color(theme::text()),
                     ),
             )
             .children(body)
@@ -221,13 +219,13 @@ fn point_row(point: &ChargePoint, now: i64) -> Element {
                     label()
                         .text(format!("{power}{plugs}"))
                         .font_size(13.0)
-                        .color(TEXT),
+                        .color(theme::text()),
                 )
                 .maybe_child(point.price.clone().map(|price| {
                     label()
                         .text(price)
                         .font_size(11.0)
-                        .color(TEXT_MUTED)
+                        .color(theme::text_muted())
                         .into_element()
                 })),
         )
@@ -259,7 +257,7 @@ fn point_row(point: &ChargePoint, now: i64) -> Element {
                     label()
                         .text(age)
                         .font_size(10.0)
-                        .color(TEXT_FAINT)
+                        .color(theme::text_faint())
                         .into_element()
                 })),
         )
@@ -325,7 +323,7 @@ fn status(leading: Element, text: &str) -> Element {
             label()
                 .text(text.to_string())
                 .font_size(12.0)
-                .color(TEXT_MUTED),
+                .color(theme::text_muted()),
         )
         .into_element()
 }

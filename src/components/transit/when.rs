@@ -2,6 +2,7 @@
 //! (journeys only) arriving by one. Times are entered in French local time, like every clock
 //! time the transit views show (see `ui::clock_time`).
 
+use crate::components::theme;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::mobile::{TOUCH, tap_padding, text_size};
@@ -9,7 +10,7 @@ use freya::{icons::lucide, prelude::*};
 
 use super::api::days_from_civil;
 use super::ui::{
-    ACCENT, DIVIDER, LATE, TEXT, TEXT_FAINT, TEXT_MUTED, central_european_offset, clock_time, icon,
+    ACCENT, LATE, central_european_offset, clock_time, icon,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -153,6 +154,7 @@ pub struct WhenPicker {
 
 impl Component for WhenPicker {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let when = self.when;
         let current = *when.read();
         // The date or time picker unfolded, if any.
@@ -166,7 +168,7 @@ impl Component for WhenPicker {
                 .background(if selected { ACCENT } else { Color::TRANSPARENT })
                 .border(
                     Border::new()
-                        .fill(if selected { ACCENT } else { DIVIDER })
+                        .fill(if selected { ACCENT } else { theme::divider() })
                         .width(1.0)
                         .alignment(BorderAlignment::Inner),
                 )
@@ -180,7 +182,7 @@ impl Component for WhenPicker {
                     label()
                         .text(text)
                         .font_size(text_size(12.0))
-                        .color(if selected { Color::WHITE } else { TEXT_MUTED }),
+                        .color(if selected { Color::WHITE } else { theme::text_muted() }),
                 )
                 .into_element()
         };
@@ -208,7 +210,7 @@ impl Component for WhenPicker {
                 .spacing(6.0)
                 .maybe_child(
                     self.icon
-                        .then(|| icon(lucide::clock(), TEXT_MUTED, 15.0).into_element()),
+                        .then(|| icon(lucide::clock(), theme::text_muted(), 15.0).into_element()),
                 )
                 .children(chips),
         );
@@ -304,14 +306,14 @@ fn field_button(
         .corner_radius(8.0f32)
         .border(
             Border::new()
-                .fill(if active { ACCENT } else { DIVIDER })
+                .fill(if active { ACCENT } else { theme::divider() })
                 .width(1.0)
                 .alignment(BorderAlignment::Inner),
         )
         .cursor(CursorIcon::Pointer)
         .on_press(on_press)
-        .child(icon(svg, if active { ACCENT } else { TEXT_MUTED }, 14.0))
-        .child(label().text(text).font_size(text_size(13.0)).color(TEXT))
+        .child(icon(svg, if active { ACCENT } else { theme::text_muted() }, 14.0))
+        .child(label().text(text).font_size(text_size(13.0)).color(theme::text()))
         .into_element()
 }
 
@@ -336,8 +338,8 @@ fn grid_cell(
                 .font_size(text_size(12.0))
                 .color(match (selected, muted) {
                     (true, _) => Color::WHITE,
-                    (false, true) => TEXT_FAINT,
-                    (false, false) => TEXT,
+                    (false, true) => theme::text_faint(),
+                    (false, false) => theme::text(),
                 }),
         )
         .into_element()
@@ -392,6 +394,7 @@ struct Calendar {
 
 impl Component for Calendar {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let mut when = self.when;
         let mut open = self.open;
         let time = when.peek().time().unwrap_or_else(next_round_time);
@@ -420,7 +423,7 @@ impl Component for Calendar {
                     .flat()
                     .maybe(!TOUCH, |button| button.compact())
                     .on_press(page(-1))
-                    .child(icon(lucide::chevron_left(), TEXT_MUTED, 16.0)),
+                    .child(icon(lucide::chevron_left(), theme::text_muted(), 16.0)),
             )
             .child(
                 label()
@@ -432,14 +435,14 @@ impl Component for Calendar {
                     .text_align(TextAlign::Center)
                     .font_size(text_size(13.0))
                     .font_weight(FontWeight::BOLD)
-                    .color(TEXT),
+                    .color(theme::text()),
             )
             .child(
                 Button::new()
                     .flat()
                     .maybe(!TOUCH, |button| button.compact())
                     .on_press(page(1))
-                    .child(icon(lucide::chevron_right(), TEXT_MUTED, 16.0)),
+                    .child(icon(lucide::chevron_right(), theme::text_muted(), 16.0)),
             );
 
         let weekdays = grid_row(
@@ -451,7 +454,7 @@ impl Component for Calendar {
                         .width(Size::flex(1.0))
                         .text_align(TextAlign::Center)
                         .font_size(text_size(11.0))
-                        .color(TEXT_FAINT)
+                        .color(theme::text_faint())
                         .into_element()
                 })
                 .collect(),
@@ -499,7 +502,7 @@ impl Component for Calendar {
             .corner_radius(10.0f32)
             .border(
                 Border::new()
-                    .fill(DIVIDER)
+                    .fill(theme::divider())
                     .width(1.0)
                     .alignment(BorderAlignment::Inner),
             )
@@ -517,6 +520,7 @@ struct TimePicker {
 
 impl Component for TimePicker {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let mut when = self.when;
         let mut open = self.open;
         let time = when.peek().time().unwrap_or_else(next_round_time);
@@ -559,7 +563,7 @@ impl Component for TimePicker {
             label()
                 .text(text.to_string())
                 .font_size(text_size(11.0))
-                .color(TEXT_FAINT)
+                .color(theme::text_faint())
                 .into_element()
         };
         let mut rows = vec![caption("Hour")];
@@ -592,7 +596,7 @@ impl Component for TimePicker {
             .corner_radius(10.0f32)
             .border(
                 Border::new()
-                    .fill(DIVIDER)
+                    .fill(theme::divider())
                     .width(1.0)
                     .alignment(BorderAlignment::Inner),
             )
@@ -608,6 +612,7 @@ struct TimeField {
 
 impl Component for TimeField {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let mut when = self.when;
         let time = when.read().time().unwrap_or_default();
         let text = use_state(|| clock_time(time));

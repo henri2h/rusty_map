@@ -1,5 +1,6 @@
 pub mod charging;
 pub mod favorites;
+pub mod fuel;
 pub mod layers;
 pub mod map_view;
 pub mod navigation;
@@ -8,5 +9,6 @@ pub mod place;
 pub mod poi_icon;
 pub mod search;
 pub mod sheet;
+pub mod theme;
 pub mod transit;
 mod wikipedia;

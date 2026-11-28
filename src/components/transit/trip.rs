@@ -7,6 +7,7 @@
 //! its text; the rail column stretches to it (a `Content::fit` row, the rail itself absolutely
 //! placed so it doesn't count towards that height — see [`rail_stack`]).
 
+use crate::components::theme;
 use std::{cmp::Reverse, collections::HashSet};
 
 use freya::{icons::lucide, prelude::*};
@@ -22,7 +23,7 @@ use super::{
     controller::{END_COLOR, START_COLOR, TransitController},
     journey::{Itinerary, Leg, LegPlace},
     ui::{
-        ACCENT, DIVIDER, LATE, LINK, LIVE, TEXT, TEXT_FAINT, TEXT_MUTED, clock_time, diff_key,
+        ACCENT, LATE, LINK, LIVE, clock_time, diff_key,
         divider, duration_text, icon, line_badge, rgb_or,
     },
     when::When,
@@ -45,8 +46,6 @@ const PASSED_DOT_Y: f32 = 11.0;
 const WALK_COLOR: Color = Color::from_rgb(95, 99, 104);
 /// Light grey: walking rails, placeholders.
 const QUIET: Color = Color::from_rgb(200, 203, 208);
-const PLACEHOLDER: Color = Color::from_rgb(241, 243, 244);
-const SELECTED_BACKGROUND: Color = Color::from_rgb(246, 249, 255);
 
 // ─── Ordering and tags ────────────────────────────────────────────────────────
 
@@ -128,14 +127,14 @@ pub fn itinerary_card(
                     clock_time(ride.start),
                     ride.from.name
                 ))
-                .color(TEXT),
+                .color(theme::text()),
             );
             match live_status(ride) {
                 Some((status, color)) => line.span(Span::new(format!("  {status}")).color(color)),
                 None => line,
             }
         }
-        None => paragraph().span(Span::new("Walk the whole way").color(TEXT)),
+        None => paragraph().span(Span::new("Walk the whole way").color(theme::text())),
     }
     .width(Size::fill())
     .font_size(text_size(12.0))
@@ -150,13 +149,13 @@ pub fn itinerary_card(
         .margin((0.0f32, 0.0f32, 8.0f32, 0.0f32))
         .corner_radius(12.0f32)
         .background(if selected {
-            SELECTED_BACKGROUND
+            theme::accent_tint()
         } else {
-            Color::WHITE
+            theme::surface()
         })
         .border(
             Border::new()
-                .fill(if selected { ACCENT } else { DIVIDER })
+                .fill(if selected { ACCENT } else { theme::divider() })
                 .width(if selected { 1.5 } else { 1.0 })
                 .alignment(BorderAlignment::Inner),
         )
@@ -178,7 +177,7 @@ pub fn itinerary_card(
                         ))
                         .font_size(text_size(15.0))
                         .font_weight(FontWeight::BOLD)
-                        .color(TEXT),
+                        .color(theme::text()),
                 )
                 .maybe_child(tag.map(tag_pill))
                 .child(rect().width(Size::flex(1.0)))
@@ -187,9 +186,9 @@ pub fn itinerary_card(
                         .text(duration_text(itinerary.duration_s()))
                         .font_size(text_size(15.0))
                         .font_weight(FontWeight::BOLD)
-                        .color(TEXT),
+                        .color(theme::text()),
                 )
-                .child(icon(lucide::chevron_right(), TEXT_FAINT, 16.0)),
+                .child(icon(lucide::chevron_right(), theme::text_faint(), 16.0)),
         )
         .child(leg_strip(itinerary))
         .child(departure)
@@ -197,7 +196,7 @@ pub fn itinerary_card(
             label()
                 .text(costs(itinerary, now).join(" · "))
                 .font_size(text_size(11.0))
-                .color(TEXT_MUTED)
+                .color(theme::text_muted())
                 .width(Size::fill()),
         )
         .into_element()
@@ -211,7 +210,7 @@ pub fn placeholder_card() -> Element {
             .width(Size::px(width))
             .height(Size::px(height))
             .corner_radius(4.0f32)
-            .background(PLACEHOLDER)
+            .background(theme::surface_alt())
             .into_element()
     };
     rect()
@@ -223,7 +222,7 @@ pub fn placeholder_card() -> Element {
         .corner_radius(12.0f32)
         .border(
             Border::new()
-                .fill(DIVIDER)
+                .fill(theme::divider())
                 .width(1.0)
                 .alignment(BorderAlignment::Inner),
         )
@@ -289,18 +288,18 @@ fn leg_strip(itinerary: &Itinerary) -> Element {
         .enumerate()
         .flat_map(|(position, leg)| {
             let separator = (position > 0)
-                .then(|| cell(icon(lucide::chevron_right(), TEXT_FAINT, 12.0).into_element()));
+                .then(|| cell(icon(lucide::chevron_right(), theme::text_faint(), 12.0).into_element()));
             let chip = if leg.is_walk() {
                 rect()
                     .horizontal()
                     .cross_align(Alignment::Center)
                     .spacing(1.0)
-                    .child(icon(lucide::footprints(), TEXT_MUTED, 14.0))
+                    .child(icon(lucide::footprints(), theme::text_muted(), 14.0))
                     .child(
                         label()
                             .text(format!("{}", (leg.end - leg.start + 30) / 60))
                             .font_size(text_size(11.0))
-                            .color(TEXT_MUTED),
+                            .color(theme::text_muted()),
                     )
                     .into_element()
             } else {
@@ -397,6 +396,7 @@ pub struct TripDetail {
 
 impl Component for TripDetail {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let scroll = use_consume::<SheetScroll>();
         let mut transit = use_consume::<TransitController>();
         // Rides showing every stop they pass, by leg index.
@@ -419,7 +419,7 @@ impl Component for TripDetail {
                             .flat()
                             .maybe(!TOUCH, |button| button.compact())
                             .on_press(move |_: Event<PressEventData>| transit.close_trip())
-                            .child(icon(lucide::arrow_left(), TEXT_MUTED, 18.0)),
+                            .child(icon(lucide::arrow_left(), theme::text_muted(), 18.0)),
                     )
                     .child(
                         rect()
@@ -434,13 +434,13 @@ impl Component for TripDetail {
                                     ))
                                     .font_size(text_size(17.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .color(TEXT),
+                                    .color(theme::text()),
                             )
                             .child(
                                 label()
                                     .text(costs(itinerary, self.now).join(" · "))
                                     .font_size(text_size(12.0))
-                                    .color(TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             )
                             // Under the times, aligned with them past the back button.
                             .child(
@@ -454,7 +454,7 @@ impl Component for TripDetail {
                             .text(duration_text(itinerary.duration_s()))
                             .font_size(text_size(17.0))
                             .font_weight(FontWeight::BOLD)
-                            .color(TEXT),
+                            .color(theme::text()),
                     ),
             );
 
@@ -711,7 +711,7 @@ fn node_row(
                 .text(clock_time(time))
                 .font_size(text_size(13.0))
                 .font_weight(FontWeight::BOLD)
-                .color(TEXT),
+                .color(theme::text()),
         )
         .maybe_child(status.map(|(text, color)| {
             label()
@@ -731,7 +731,7 @@ fn node_row(
             .padding((0.0f32, 0.0f32, 14.0f32, 8.0f32))
             .font_size(text_size(14.0))
             .font_weight(FontWeight::BOLD)
-            .color(TEXT)
+            .color(theme::text())
             .into_element(),
     )
 }
@@ -751,7 +751,7 @@ fn walk_row(leg: &Leg) -> Element {
             .cross_align(Alignment::Center)
             .spacing(6.0)
             .padding((4.0f32, 0.0f32, 18.0f32, 8.0f32))
-            .child(icon(lucide::footprints(), TEXT_MUTED, 15.0))
+            .child(icon(lucide::footprints(), theme::text_muted(), 15.0))
             .child(
                 label()
                     .text(format!(
@@ -759,7 +759,7 @@ fn walk_row(leg: &Leg) -> Element {
                         duration_text((leg.end - leg.start).max(60))
                     ))
                     .font_size(text_size(12.0))
-                    .color(TEXT_MUTED),
+                    .color(theme::text_muted()),
             )
             .into_element(),
     )
@@ -836,20 +836,20 @@ fn ride_rows(index: usize, leg: &Leg, mut expanded: State<HashSet<usize>>) -> Ve
                         .width(Size::flex(1.0))
                         .font_size(text_size(13.0))
                         .font_weight(FontWeight::BOLD)
-                        .color(TEXT)
+                        .color(theme::text())
                         .max_lines(2)
                         .text_overflow(TextOverflow::Ellipsis),
                 )
                 .maybe_child(
                     (leg.wheelchair_accessible == Some(true))
-                        .then(|| icon(lucide::accessibility(), TEXT_MUTED, 15.0).into_element()),
+                        .then(|| icon(lucide::accessibility(), theme::text_muted(), 15.0).into_element()),
                 ),
         )
         .maybe_child((!operator.is_empty()).then(|| {
             label()
                 .text(operator)
                 .font_size(text_size(11.0))
-                .color(TEXT_FAINT)
+                .color(theme::text_faint())
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis)
                 .into_element()
@@ -889,7 +889,7 @@ fn passed_stop_row(stop: &LegPlace, color: Color) -> Element {
         label()
             .text(stop.time.map(clock_time).unwrap_or_default())
             .font_size(text_size(11.0))
-            .color(TEXT_FAINT)
+            .color(theme::text_faint())
     };
     timeline_row(
         Some(
@@ -904,7 +904,7 @@ fn passed_stop_row(stop: &LegPlace, color: Color) -> Element {
             .width(Size::fill())
             .padding((3.0f32, 0.0f32, 6.0f32, 8.0f32))
             .font_size(text_size(12.0))
-            .color(TEXT_MUTED)
+            .color(theme::text_muted())
             .max_lines(1)
             .text_overflow(TextOverflow::Ellipsis)
             .into_element(),

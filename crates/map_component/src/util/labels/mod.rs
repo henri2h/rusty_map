@@ -79,6 +79,17 @@ const ICON_PIN_FILL: freya::engine::prelude::Color =
     freya::engine::prelude::Color::from_argb(235, 255, 255, 255);
 const ICON_PIN_STROKE: freya::engine::prelude::Color =
     freya::engine::prelude::Color::from_argb(90, 66, 62, 82);
+/// The pin on the night style: grey, not to glare, still light enough for the dark glyph.
+const ICON_PIN_FILL_DARK: freya::engine::prelude::Color =
+    freya::engine::prelude::Color::from_argb(225, 154, 160, 166);
+
+/// The map shows its night style: pins dim (see [`set_dark`]).
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pins for the night style (`true`) or the day one.
+pub fn set_dark(dark: bool) {
+    DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// A label candidate projected to screen space, ready for sorting/collision.
 #[derive(Clone, Copy)]
@@ -915,7 +926,11 @@ fn draw_image_cropped(
 fn draw_pin_circle(canvas: &Canvas, screen_x: f32, screen_y: f32, opacity: f32) {
     let mut fill = Paint::default();
     fill.set_anti_alias(true);
-    fill.set_color(ICON_PIN_FILL);
+    fill.set_color(if DARK.load(std::sync::atomic::Ordering::Relaxed) {
+        ICON_PIN_FILL_DARK
+    } else {
+        ICON_PIN_FILL
+    });
     fill.set_alpha_f(fill.alpha_f() * opacity);
     canvas.draw_circle((screen_x, screen_y), ICON_PIN_RADIUS_PX, &fill);
 

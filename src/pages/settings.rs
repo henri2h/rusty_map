@@ -2,19 +2,20 @@
 //! attribution their licences ask for, in one place, beyond the map's own corner credit.
 //! Drawn over the map inside `HomePage`, like the favorites page.
 
+use crate::components::theme;
 use bytes::Bytes;
 use freya::{icons::lucide, prelude::*};
 
 use crate::{
-    components::{charging, transit},
+    components::{
+        charging,
+        theme::MapTheme,
+        transit,
+    },
     mobile::{Haptic, TOUCH, haptic, is_back, tap_padding, text_size, use_screen},
 };
 
-const TEXT: Color = Color::from_rgb(32, 33, 36);
-const TEXT_MUTED: Color = Color::from_rgb(95, 99, 104);
 const ACCENT: Color = Color::from_rgb(26, 115, 232);
-const DIVIDER: Color = Color::from_rgb(232, 234, 237);
-const PAGE: Color = Color::from_rgb(246, 247, 249);
 
 /// Maximum width of the centred column holding the cards.
 const COLUMN_WIDTH: f32 = 640.0;
@@ -93,26 +94,43 @@ pub struct SettingsPage {
 
 impl Component for SettingsPage {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         // Hooks before the early return: their count must not change between renders.
         let insets = use_screen().insets;
+        let theme = use_consume::<State<MapTheme>>();
         let mut open = self.open;
         if !*open.read() {
             return rect().into_element();
         }
 
         let mut column: Vec<Element> = vec![
+            section_title(lucide::map(), "Map"),
+            card(vec![
+                label()
+                    .text("Theme")
+                    .font_size(text_size(15.0))
+                    .font_weight(FontWeight::BOLD)
+                    .color(theme::text())
+                    .into_element(),
+                label()
+                    .text("Auto turns the map dark after sunset, and light again at dawn.")
+                    .font_size(text_size(13.0))
+                    .color(theme::text_muted())
+                    .into_element(),
+                theme_picker(theme),
+            ]),
             section_title(lucide::info(), "About"),
             card(vec![
                 label()
                     .text("Rusty Map")
                     .font_size(text_size(15.0))
                     .font_weight(FontWeight::BOLD)
-                    .color(TEXT)
+                    .color(theme::text())
                     .into_element(),
                 label()
                     .text(format!("Version {}", env!("CARGO_PKG_VERSION")))
                     .font_size(text_size(13.0))
-                    .color(TEXT_MUTED)
+                    .color(theme::text_muted())
                     .into_element(),
             ]),
             section_title(lucide::database(), "Data & attribution"),
@@ -125,7 +143,7 @@ impl Component for SettingsPage {
                     rect()
                         .width(Size::fill())
                         .height(Size::px(1.0))
-                        .background(DIVIDER)
+                        .background(theme::divider())
                         .into_element()
                 });
                 divider.into_iter().chain([source_row(source)])
@@ -139,7 +157,7 @@ impl Component for SettingsPage {
             .height(Size::percent(100.))
             // As the favorites page; the two are never open together.
             .layer(Layer::OverlayLevel(3))
-            .background(PAGE)
+            .background(theme::page())
             .vertical()
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
                 if is_back(&e.key) {
@@ -153,10 +171,10 @@ impl Component for SettingsPage {
                     .cross_align(Alignment::Center)
                     .spacing(10.0)
                     .padding((14.0 + insets.top, 16.0, 14.0, 16.0))
-                    .background(Color::WHITE)
+                    .background(theme::surface())
                     .border(
                         Border::new()
-                            .fill(DIVIDER)
+                            .fill(theme::divider())
                             .width(1.0)
                             .alignment(BorderAlignment::Inner),
                     )
@@ -165,15 +183,15 @@ impl Component for SettingsPage {
                             .flat()
                             .maybe(!TOUCH, |button| button.compact())
                             .on_press(move |_: Event<PressEventData>| open.set(false))
-                            .child(icon(lucide::arrow_left(), TEXT_MUTED, 18.0)),
+                            .child(icon(lucide::arrow_left(), theme::text_muted(), 18.0)),
                     )
-                    .child(icon(lucide::settings(), TEXT_MUTED, 18.0))
+                    .child(icon(lucide::settings(), theme::text_muted(), 18.0))
                     .child(
                         label()
                             .text("Settings")
                             .font_size(text_size(18.0))
                             .font_weight(FontWeight::BOLD)
-                            .color(TEXT),
+                            .color(theme::text()),
                     ),
             )
             .child(
@@ -225,13 +243,13 @@ fn source_row(source: &Source) -> Element {
                         .text(source.name)
                         .font_size(text_size(14.0))
                         .font_weight(FontWeight::BOLD)
-                        .color(TEXT),
+                        .color(theme::text()),
                 )
                 .child(
                     label()
                         .text(source.provides)
                         .font_size(text_size(12.0))
-                        .color(TEXT_MUTED),
+                        .color(theme::text_muted()),
                 )
                 .maybe_child(source.licence.map(|licence| {
                     label()
@@ -241,7 +259,7 @@ fn source_row(source: &Source) -> Element {
                         .into_element()
                 })),
         )
-        .child(icon(lucide::external_link(), TEXT_MUTED, 16.0))
+        .child(icon(lucide::external_link(), theme::text_muted(), 16.0))
         .into_element()
 }
 
@@ -252,10 +270,10 @@ fn card(children: Vec<Element>) -> Element {
         .spacing(4.0)
         .padding((12.0f32, 16.0f32))
         .corner_radius(12.0f32)
-        .background(Color::WHITE)
+        .background(theme::surface())
         .border(
             Border::new()
-                .fill(DIVIDER)
+                .fill(theme::divider())
                 .width(1.0)
                 .alignment(BorderAlignment::Inner),
         )
@@ -269,13 +287,13 @@ fn section_title(svg: Bytes, text: &'static str) -> Element {
         .cross_align(Alignment::Center)
         .spacing(8.0)
         .margin((12.0f32, 4.0f32, 8.0f32, 4.0f32))
-        .child(icon(svg, TEXT_MUTED, 15.0))
+        .child(icon(svg, theme::text_muted(), 15.0))
         .child(
             label()
                 .text(text)
                 .font_size(text_size(13.0))
                 .font_weight(FontWeight::BOLD)
-                .color(TEXT_MUTED),
+                .color(theme::text_muted()),
         )
         .into_element()
 }
@@ -285,4 +303,46 @@ fn icon(svg: Bytes, color: Color, size: f32) -> SvgViewer {
         .width(Size::px(size))
         .height(Size::px(size))
         .color(color)
+}
+
+/// Auto / Day / Night, side by side, the current one filled.
+fn theme_picker(mut theme: State<MapTheme>) -> Element {
+    let current = *theme.read();
+    rect()
+        .horizontal()
+        .content(Content::flex())
+        .width(Size::fill())
+        .spacing(8.0)
+        .margin((6.0f32, 0.0f32, 0.0f32, 0.0f32))
+        .children(MapTheme::ALL.into_iter().map(|option| {
+            let selected = option == current;
+            let (background, foreground) = if selected {
+                (ACCENT, Color::WHITE)
+            } else {
+                (theme::surface_alt(), theme::text())
+            };
+            rect()
+                .width(Size::flex(1.0))
+                .padding((tap_padding(6.0), 8.0))
+                .corner_radius(18.0f32)
+                .background(background)
+                .center()
+                .cursor(CursorIcon::Pointer)
+                .on_press(move |_: Event<PressEventData>| {
+                    if !selected {
+                        haptic(Haptic::Toggle);
+                        option.save();
+                        theme.set(option);
+                    }
+                })
+                .child(
+                    label()
+                        .text(option.label())
+                        .font_size(text_size(13.0))
+                        .font_weight(FontWeight::BOLD)
+                        .color(foreground),
+                )
+                .into_element()
+        }))
+        .into_element()
 }

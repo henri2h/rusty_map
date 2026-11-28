@@ -14,6 +14,7 @@
 //! debounce-via-cancel-and-resleep on every keystroke, minimum query length, location-biased
 //! results.
 
+use crate::components::theme;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -228,14 +229,8 @@ fn fold(text: &str) -> String {
     folded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-const TEXT: Color = Color::from_rgb(32, 33, 36);
-const TEXT_MUTED: Color = Color::from_rgb(95, 99, 104);
-const TEXT_FAINT: Color = Color::from_rgb(140, 144, 150);
 const ACCENT: Color = Color::from_rgb(26, 115, 232);
 /// A light wash of [`ACCENT`], behind its icons.
-const ACCENT_TINT: Color = Color::from_rgb(232, 240, 254);
-const DIVIDER: Color = Color::from_rgb(232, 234, 237);
-const SURFACE_ALT: Color = Color::from_rgb(244, 246, 248);
 const STAR: Color = Color::from_rgb(242, 153, 0);
 const OPEN: Color = Color::from_rgb(24, 128, 56);
 const CLOSING_SOON: Color = Color::from_rgb(227, 116, 0);
@@ -267,6 +262,7 @@ impl SearchPanel {
 
 impl Component for SearchPanel {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let (map, places, search, transit) = (&self.map, &self.places, &self.search, &self.transit);
         let favorites = use_consume::<Favorites>();
         // Favorites show only while the search box has focus — when the user starts a search.
@@ -382,7 +378,7 @@ impl Component for SearchPanel {
                 rect()
                     .cursor(CursorIcon::Pointer)
                     .child(
-                        icon(lucide::arrow_left(), TEXT_MUTED)
+                        icon(lucide::arrow_left(), theme::text_muted())
                             // The input claims the pointer otherwise (see the ✕ below).
                             .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
                             .on_press(move |e: Event<PressEventData>| {
@@ -395,7 +391,7 @@ impl Component for SearchPanel {
                     )
                     .into_element()
             } else {
-                icon(lucide::search(), TEXT_FAINT).into_element()
+                icon(lucide::search(), theme::text_faint()).into_element()
             })
             .a11y_id(input_id)
             .on_validate(on_validate)
@@ -430,7 +426,7 @@ impl Component for SearchPanel {
             let mut transit = transit.clone();
             input = input.trailing(
                 rect().cursor(CursorIcon::Pointer).child(
-                    icon(lucide::x(), TEXT_MUTED)
+                    icon(lucide::x(), theme::text_muted())
                         // The input claims the pointer otherwise: the press would just move the
                         // text cursor instead of reaching this handler.
                         .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
@@ -614,7 +610,7 @@ impl Component for SearchPanel {
         let handle = if typing {
             sheet_handle(pull, close_sheet.clone())
         } else if sheet {
-            sheet_state.grab_bar(DIVIDER)
+            sheet_state.grab_bar(theme::divider())
         } else {
             // Keeps the children's positions, and so the input and its focus, when the pill
             // turns into the sheet.
@@ -646,9 +642,9 @@ impl Component for SearchPanel {
         panel
             // Opaque as a bottom sheet: the map controls under it otherwise show through.
             .background(if sheet {
-                Color::WHITE
+                theme::surface()
             } else {
-                Color::from_argb(250, 255, 255, 255)
+                theme::chip()
             })
             .maybe(!sheet, |r| {
                 r.corner_radius(match (drawer_open, rounded) {
@@ -796,7 +792,7 @@ fn bottom_sheet(screen: Screen, height: f32, offset: f32) -> Rect {
 /// here only, so scrolling the sheet's content never drags it.
 fn sheet_handle(pull: SheetPull, mut on_press: impl FnMut() + 'static) -> Element {
     SheetHandle::new(pull)
-        .handle_color(DIVIDER)
+        .handle_color(theme::divider())
         .on_press(move |_| {
             haptic(Haptic::Press);
             on_press();
@@ -861,12 +857,12 @@ fn transit_view(
                         .horizontal()
                         .cross_align(Alignment::Center)
                         .spacing(6.0)
-                        .child(icon(lucide::arrow_left(), TEXT_MUTED))
+                        .child(icon(lucide::arrow_left(), theme::text_muted()))
                         .child(
                             label()
                                 .text("Back")
                                 .font_size(text_size(13.0))
-                                .color(TEXT_MUTED),
+                                .color(theme::text_muted()),
                         ),
                 ),
         )
@@ -895,7 +891,7 @@ fn divider() -> impl IntoElement {
     rect()
         .width(Size::fill())
         .height(Size::px(1.0))
-        .background(DIVIDER)
+        .background(theme::divider())
 }
 
 /// The pill's dropdown: the result rows, or a one-line status when there's nothing to list yet.
@@ -970,7 +966,7 @@ fn results_dropdown(
                         n => format!("{n} places · nearest first"),
                     })
                     .font_size(text_size(12.0))
-                    .color(TEXT_FAINT)
+                    .color(theme::text_faint())
                     .margin((8.0f32, 4.0f32, 2.0f32, 4.0f32)),
             )
             .children(rows)
@@ -989,12 +985,12 @@ fn results_dropdown(
             .cross_align(Alignment::Center)
             .spacing(10.0)
             .padding((12.0f32, 8.0f32))
-            .child(icon(svg, TEXT_FAINT))
+            .child(icon(svg, theme::text_faint()))
             .child(
                 label()
                     .text(text)
                     .font_size(text_size(13.0))
-                    .color(TEXT_MUTED),
+                    .color(theme::text_muted()),
             )
             .into_element()
     };
@@ -1060,7 +1056,7 @@ fn result_row(
             .corner_radius(20.0f32)
             .center()
             .cursor(CursorIcon::Pointer)
-            .background(ACCENT_TINT)
+            .background(theme::accent_tint())
             // The row is a button too: this press is the shortcut's, not the row's.
             .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
             .on_press(move |e: Event<PressEventData>| {
@@ -1099,7 +1095,7 @@ fn result_row(
                         .height(Size::px(RESULT_DISC))
                         .corner_radius(RESULT_DISC / 2.0)
                         .center()
-                        .background(ACCENT_TINT)
+                        .background(theme::accent_tint())
                         .child(kind_icon),
                 )
                 .child(
@@ -1112,7 +1108,7 @@ fn result_row(
                                 .text(title)
                                 .font_size(text_size(15.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .color(TEXT)
+                                .color(theme::text())
                                 .max_lines(1)
                                 .text_overflow(TextOverflow::Ellipsis),
                         )
@@ -1121,7 +1117,7 @@ fn result_row(
                                 label()
                                     .text(facts)
                                     .font_size(text_size(13.0))
-                                    .color(TEXT_MUTED)
+                                    .color(theme::text_muted())
                                     .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis),
                             )
@@ -1131,7 +1127,7 @@ fn result_row(
                                 label()
                                     .text(address)
                                     .font_size(text_size(13.0))
-                                    .color(TEXT_FAINT)
+                                    .color(theme::text_faint())
                                     .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis),
                             )
@@ -1250,7 +1246,7 @@ fn category_chips(
         let map = map.clone();
         let mut search = search.clone();
         chip(
-            poi_icon(sprites, category.kind, None, 14.0, TEXT_MUTED),
+            poi_icon(sprites, category.kind, None, 14.0, theme::text_muted()),
             category.label,
             move || {
                 search_category(category, &map, &mut search);
@@ -1390,7 +1386,7 @@ fn chip(icon: Element, name: &str, mut on_press: impl FnMut() + 'static) -> Elem
         .spacing(5.0)
         .padding((tap_padding(4.0), 10.0))
         .corner_radius(14.0f32)
-        .background(SURFACE_ALT)
+        .background(theme::surface_alt())
         .cursor(CursorIcon::Pointer)
         .on_press(move |_: Event<PressEventData>| {
             haptic(Haptic::Press);
@@ -1401,7 +1397,7 @@ fn chip(icon: Element, name: &str, mut on_press: impl FnMut() + 'static) -> Elem
             label()
                 .text(name.to_string())
                 .font_size(text_size(12.0))
-                .color(TEXT)
+                .color(theme::text())
                 .max_lines(1),
         )
         .into_element()
@@ -1594,13 +1590,13 @@ fn place_details(
             rect()
                 .padding((4.0f32, 10.0f32))
                 .corner_radius(12.0f32)
-                .background(SURFACE_ALT)
+                .background(theme::surface_alt())
                 .margin((0.0f32, 0.0f32, 12.0f32, 0.0f32))
                 .child(
                     label()
                         .text(subtitle)
                         .font_size(text_size(12.0))
-                        .color(TEXT_MUTED),
+                        .color(theme::text_muted()),
                 )
                 .into_element(),
         );
@@ -1736,7 +1732,7 @@ fn place_details(
                             label()
                                 .text(if saved { "Saved" } else { "Save" })
                                 .font_size(text_size(13.0))
-                                .color(TEXT),
+                                .color(theme::text()),
                         ),
                 )
                 .into_element()
@@ -1827,7 +1823,7 @@ fn place_details(
                     label()
                         .text("Loading details…")
                         .font_size(text_size(12.0))
-                        .color(TEXT_FAINT),
+                        .color(theme::text_faint()),
                 )
                 .into_element(),
         );
@@ -1836,7 +1832,7 @@ fn place_details(
             label()
                 .text("No further details for this place.")
                 .font_size(text_size(12.0))
-                .color(TEXT_FAINT)
+                .color(theme::text_faint())
                 .margin((8.0f32, 0.0f32))
                 .into_element(),
         );
@@ -1926,7 +1922,7 @@ fn place_header(title: &str, subtitle: &str, mut on_close: impl FnMut() + 'stati
                         .text(title.to_string())
                         .font_size(text_size(20.0))
                         .font_weight(FontWeight::BOLD)
-                        .color(TEXT)
+                        .color(theme::text())
                         .max_lines(3)
                         .text_overflow(TextOverflow::Ellipsis),
                 )
@@ -1935,7 +1931,7 @@ fn place_header(title: &str, subtitle: &str, mut on_close: impl FnMut() + 'stati
                         label()
                             .text(subtitle.to_string())
                             .font_size(text_size(14.0))
-                            .color(TEXT_MUTED)
+                            .color(theme::text_muted())
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis),
                     )
@@ -1945,13 +1941,13 @@ fn place_header(title: &str, subtitle: &str, mut on_close: impl FnMut() + 'stati
             rect()
                 .padding(tap_padding(8.0))
                 .corner_radius(20.0f32)
-                .background(SURFACE_ALT)
+                .background(theme::surface_alt())
                 .cursor(CursorIcon::Pointer)
                 .on_press(move |_: Event<PressEventData>| {
                     haptic(Haptic::Press);
                     on_close();
                 })
-                .child(icon(lucide::x(), TEXT_MUTED)),
+                .child(icon(lucide::x(), theme::text_muted())),
         )
         .into_element()
 }
@@ -1981,14 +1977,14 @@ fn action_button(
                 .height(Size::px(44.0))
                 .corner_radius(22.0f32)
                 .center()
-                .background(if primary { ACCENT } else { SURFACE_ALT })
+                .background(if primary { ACCENT } else { theme::surface_alt() })
                 .child(icon(svg, if primary { Color::WHITE } else { ACCENT })),
         )
         .child(
             label()
                 .text(name)
                 .font_size(text_size(12.0))
-                .color(if primary { ACCENT } else { TEXT }),
+                .color(if primary { ACCENT } else { theme::text() }),
         )
         .into_element()
 }
@@ -2059,7 +2055,7 @@ fn icon_row(key: &str, content: impl IntoElement) -> impl IntoElement {
             rect()
                 .width(Size::px(ICON_SIZE))
                 .height(Size::px(ICON_SIZE))
-                .maybe_child(detail_icon(key).map(|svg| icon(svg, TEXT_MUTED).into_element())),
+                .maybe_child(detail_icon(key).map(|svg| icon(svg, theme::text_muted()).into_element())),
         )
         .child(rect().vertical().width(Size::flex(1.0)).child(content))
 }
@@ -2093,14 +2089,14 @@ fn detail_row(key: String, value: String) -> Element {
                 label()
                     .text(value)
                     .font_size(text_size(14.0))
-                    .color(TEXT)
+                    .color(theme::text())
                     .width(Size::fill()),
             )
             .child(
                 label()
                     .text(key.clone())
                     .font_size(text_size(11.0))
-                    .color(TEXT_FAINT),
+                    .color(theme::text_faint()),
             ),
     )
     .into_element()
@@ -2144,7 +2140,7 @@ fn contact_row(key: String, value: String, scheme: &'static str) -> Element {
                 label()
                     .text(key.clone())
                     .font_size(text_size(11.0))
-                    .color(TEXT_FAINT),
+                    .color(theme::text_faint()),
             ),
     )
     .into_element()
@@ -2158,6 +2154,7 @@ struct CoordinatesRow {
 
 impl Component for CoordinatesRow {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let mut copied = use_state(|| false);
         let value = self.value.clone();
         let hint = if *copied.read() {
@@ -2185,14 +2182,14 @@ impl Component for CoordinatesRow {
                     label()
                         .text(self.value.clone())
                         .font_size(text_size(14.0))
-                        .color(TEXT)
+                        .color(theme::text())
                         .width(Size::fill()),
                 )
                 .child(
                     label()
                         .text(hint)
                         .font_size(text_size(11.0))
-                        .color(TEXT_FAINT),
+                        .color(theme::text_faint()),
                 ),
         )
     }
@@ -2226,14 +2223,14 @@ fn hours_table(key: &str, value: String, open_now: bool) -> impl IntoElement {
                             .text(rule.days)
                             .width(Size::px(96.0))
                             .font_size(text_size(13.0))
-                            .color(TEXT_MUTED),
+                            .color(theme::text_muted()),
                     )
                     .child(
                         label()
                             .text(rule.hours)
                             .width(Size::flex(1.0))
                             .font_size(text_size(13.0))
-                            .color(TEXT),
+                            .color(theme::text()),
                     )
                     .into_element()
             }))
@@ -2241,7 +2238,7 @@ fn hours_table(key: &str, value: String, open_now: bool) -> impl IntoElement {
                 label()
                     .text(key.to_string())
                     .font_size(text_size(11.0))
-                    .color(TEXT_FAINT),
+                    .color(theme::text_faint()),
             ),
     )
 }
@@ -2266,6 +2263,7 @@ fn local_week_minute() -> u32 {
 
 impl Component for OpenNow {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let mut now = use_state(local_week_minute);
         // Tied to this component's scope: stops with the place's details.
         use_hook(move || {
@@ -2319,7 +2317,7 @@ impl Component for OpenNow {
                 label()
                     .text(format!("· {detail}"))
                     .font_size(text_size(13.0))
-                    .color(TEXT_MUTED)
+                    .color(theme::text_muted())
                     .into_element()
             }))
             .into_element()
@@ -2333,26 +2331,26 @@ fn wikipedia_block(intro: String) -> impl IntoElement {
         .spacing(6.0)
         .padding(12.0f32)
         .corner_radius(10.0f32)
-        .background(SURFACE_ALT)
+        .background(theme::surface_alt())
         .margin((8.0f32, 0.0f32, 8.0f32, 0.0f32))
         .child(
             rect()
                 .horizontal()
                 .cross_align(Alignment::Center)
                 .spacing(8.0)
-                .child(icon(lucide::book_open(), TEXT_MUTED))
+                .child(icon(lucide::book_open(), theme::text_muted()))
                 .child(
                     label()
                         .text("From Wikipedia")
                         .font_size(text_size(11.0))
-                        .color(TEXT_FAINT),
+                        .color(theme::text_faint()),
                 )
                 // The intro's licence, which reusing Wikipedia text requires showing.
                 .child(
                     label()
                         .text("CC BY-SA 4.0")
                         .font_size(text_size(11.0))
-                        .color(TEXT_FAINT)
+                        .color(theme::text_faint())
                         .cursor(CursorIcon::Pointer)
                         .on_press(|_: Event<PressEventData>| {
                             crate::mobile::open_url(
@@ -2365,7 +2363,7 @@ fn wikipedia_block(intro: String) -> impl IntoElement {
             label()
                 .text(intro)
                 .font_size(text_size(13.0))
-                .color(TEXT)
+                .color(theme::text())
                 .width(Size::fill()),
         )
 }
@@ -2424,6 +2422,7 @@ struct AboutRows {
 
 impl Component for AboutRows {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let mut open = use_state(|| false);
         let is_open = *open.read();
         rect()
@@ -2441,18 +2440,18 @@ impl Component for AboutRows {
                     .padding((tap_padding(8.0), 0.0))
                     .cursor(CursorIcon::Pointer)
                     .on_press(move |_: Event<PressEventData>| open.toggle())
-                    .child(icon(lucide::info(), TEXT_FAINT))
+                    .child(icon(lucide::info(), theme::text_faint()))
                     .child(
                         label()
                             .text("About this data")
                             .width(Size::flex(1.0))
                             .font_size(text_size(12.0))
-                            .color(TEXT_MUTED),
+                            .color(theme::text_muted()),
                     )
                     .child(
                         rect()
                             .rotate(if is_open { 180.0 } else { 0.0 })
-                            .child(icon(lucide::chevron_down(), TEXT_FAINT)),
+                            .child(icon(lucide::chevron_down(), theme::text_faint())),
                     ),
             )
             .maybe(is_open, |r| {
@@ -2481,6 +2480,7 @@ struct RawTags {
 
 impl Component for RawTags {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let mut open = use_state(|| false);
         let is_open = *open.read();
         let header = format!("{} more tag{}", self.tags.len(), plural(self.tags.len()));
@@ -2502,18 +2502,18 @@ impl Component for RawTags {
                             .width(Size::fill())
                             .cross_align(Alignment::Center)
                             .spacing(8.0)
-                            .child(icon(lucide::hash(), TEXT_FAINT))
+                            .child(icon(lucide::hash(), theme::text_faint()))
                             .child(
                                 label()
                                     .text(header)
                                     .width(Size::flex(1.0))
                                     .font_size(text_size(12.0))
-                                    .color(TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             )
                             .child(
                                 rect()
                                     .rotate(if is_open { 180.0 } else { 0.0 })
-                                    .child(icon(lucide::chevron_down(), TEXT_FAINT)),
+                                    .child(icon(lucide::chevron_down(), theme::text_faint())),
                             ),
                     ),
             )
@@ -2530,14 +2530,14 @@ impl Component for RawTags {
                                 .text(key.clone())
                                 .width(Size::px(130.0))
                                 .font_size(text_size(12.0))
-                                .color(TEXT_FAINT),
+                                .color(theme::text_faint()),
                         )
                         .child(
                             label()
                                 .text(value.clone())
                                 .width(Size::flex(1.0))
                                 .font_size(text_size(12.0))
-                                .color(TEXT),
+                                .color(theme::text()),
                         )
                         .into_element()
                 }))

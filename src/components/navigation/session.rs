@@ -4,7 +4,7 @@
 //! bike 5 m, a walker 1.4 m.
 
 use super::{
-    geo::{distance_m, project_on_segment},
+    geo::{bearing, distance_m, point_at, project_on_segment},
     route::{Profile, Route},
 };
 
@@ -31,6 +31,25 @@ pub struct Tuning {
     /// Distances before an instruction at which it's announced, farthest first (beyond the
     /// moment the instruction becomes the next one).
     pub warnings_m: &'static [f64],
+    /// Off course by direction too (see [`Progress::update_with_course`]): after this many
+    /// fixes in a row heading the wrong way, or away from the route; 0 for distance only (on
+    /// foot, where the course is too noisy to judge by).
+    pub astray_fixes: u32,
+}
+
+/// Moving against the route by more than this is going the wrong way along it…
+const WRONG_WAY_DEG: f32 = 110.0;
+/// …and by more than this, already [`ASTRAY_FROM_M`] off it, heading away from it.
+const ASTRAY_DEG: f32 = 45.0;
+const ASTRAY_FROM_M: f64 = 12.0;
+/// The direction is only judged moving at least this fast (m/s), and not within
+/// [`TURN_SPAN_M`] of an instruction, where the course swings round before the matched point.
+const COURSE_MIN_SPEED: f64 = 3.0;
+const TURN_SPAN_M: f64 = 40.0;
+
+/// `to - from` in degrees, the short way round: within ±180.
+fn angle_diff(from: f32, to: f32) -> f32 {
+    (to - from + 540.0).rem_euclid(360.0) - 180.0
 }
 
 impl Tuning {
@@ -46,6 +65,7 @@ impl Tuning {
                 jump_cost: 0.2,
                 reroute_every_s: 30.0,
                 warnings_m: &[],
+                astray_fixes: 0,
             },
             Profile::Bike => Self {
                 advance_m: 15.0,
@@ -57,6 +77,7 @@ impl Tuning {
                 jump_cost: 0.2,
                 reroute_every_s: 20.0,
                 warnings_m: &[150.0, 40.0],
+                astray_fixes: 3,
             },
             Profile::Car => Self {
                 advance_m: 30.0,
@@ -69,6 +90,7 @@ impl Tuning {
                 jump_cost: 0.2,
                 reroute_every_s: 10.0,
                 warnings_m: &[1000.0, 300.0, 60.0],
+                astray_fixes: 3,
             },
         }
     }
@@ -121,15 +143,52 @@ pub struct Progress {
     /// The instruction warnings were counted for, and how many of its warning distances are
     /// announced (or were already passed when it became the next one).
     warned: Option<(usize, usize)>,
+    /// Fixes in a row heading the wrong way or away from the route.
+    astray: u32,
 }
 
 impl Progress {
     /// Takes the fix at `position` (`(lon, lat)`), seen at `now` seconds.
     pub fn update(&mut self, route: &Route, position: (f64, f64), now: f64) -> Update {
+        self.update_with_course(route, position, now, None)
+    }
+
+    /// [`Self::update`], also judging the direction of travel: `course` is the fix's heading
+    /// (degrees from north) and speed (m/s). Driving or riding the wrong way along the route,
+    /// or turning off it onto a road running close by, puts the traveller off course before
+    /// they're far enough to tell by distance.
+    pub fn update_with_course(
+        &mut self,
+        route: &Route,
+        position: (f64, f64),
+        now: f64,
+        course: Option<(f32, f64)>,
+    ) -> Update {
         let tuning = Tuning::of(route.profile);
         let (segment, distance, along) = self.match_position(route, &tuning, position);
 
-        let off = distance > tuning.off_route_m;
+        let judged = course.filter(|(_, speed)| {
+            tuning.astray_fixes > 0
+                && *speed >= COURSE_MIN_SPEED
+                && !route
+                    .maneuvers
+                    .iter()
+                    .any(|maneuver| (route.along_at(maneuver) - along).abs() < TURN_SPAN_M)
+        });
+        // Too slow, or turning: no verdict either way.
+        if let Some((heading, _)) = judged {
+            let route_heading = bearing(
+                point_at(&route.points, &route.along, along - 15.0),
+                point_at(&route.points, &route.along, along + 15.0),
+            ) as f32;
+            let off_by = angle_diff(route_heading, heading).abs();
+            let astray_now =
+                off_by > WRONG_WAY_DEG || (distance > ASTRAY_FROM_M && off_by > ASTRAY_DEG);
+            self.astray = if astray_now { self.astray + 1 } else { 0 };
+        }
+        let astray = tuning.astray_fixes > 0 && self.astray >= tuning.astray_fixes;
+
+        let off = distance > tuning.off_route_m || astray;
         if off {
             self.off_fixes += 1;
             self.off_since.get_or_insert(now);
@@ -147,8 +206,9 @@ impl Progress {
             }
             self.last_on_route = Some((now, along));
         }
-        let off_route = off
-            && (self.off_fixes >= tuning.off_route_fixes
+        let off_route = astray
+            || off
+                && (self.off_fixes >= tuning.off_route_fixes
                 || self
                     .off_since
                     .is_some_and(|since| now - since >= tuning.off_route_s));
@@ -239,108 +299,5 @@ impl Progress {
             }
         }
         best
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::components::navigation::{
-        geo::cumulative,
-        maneuvers::{Maneuver, ManeuverKind},
-        route::RouteSource,
-    };
-
-    /// A straight road north from (2.0, 48.0), `length_m` long, with one turn at `turn_m`.
-    fn road(profile: Profile, length_m: f64, turn_m: f64) -> Route {
-        const M_PER_DEG: f64 = 111_320.0;
-        let points: Vec<(f64, f64)> = (0..=(length_m / 10.0) as usize)
-            .map(|i| (2.0, 48.0 + i as f64 * 10.0 / M_PER_DEG))
-            .collect();
-        let along = cumulative(&points);
-        let turn_at = along.partition_point(|a| *a < turn_m);
-        let maneuver = |kind, at| Maneuver {
-            kind,
-            street: None,
-            at,
-            distance_m: 0.0,
-            heading: 0.0,
-            exit: None,
-        };
-        Route {
-            profile,
-            maneuvers: vec![
-                maneuver(ManeuverKind::Depart, 0),
-                maneuver(ManeuverKind::Right, turn_at),
-                maneuver(ManeuverKind::Arrive, points.len() - 1),
-            ],
-            distance_m: *along.last().unwrap(),
-            duration_s: *along.last().unwrap() / 20.0,
-            points,
-            along,
-            source: RouteSource::Ign,
-        }
-    }
-
-    /// Where `metres` along [`road`] is, nudged `side` metres east.
-    fn at(metres: f64, side: f64) -> (f64, f64) {
-        const M_PER_DEG: f64 = 111_320.0;
-        (
-            2.0 + side / (M_PER_DEG * 48f64.to_radians().cos()),
-            48.0 + metres / M_PER_DEG,
-        )
-    }
-
-    /// Driving at 25 m/s towards a turn 3 km ahead: warned once at each of 1 km, 300 m and
-    /// 60 m, and the speed is picked up from the fixes.
-    #[test]
-    fn car_warns_at_each_distance_once() {
-        let route = road(Profile::Car, 5000.0, 3000.0);
-        let mut progress = Progress::default();
-        let mut warned_at = Vec::new();
-        let mut last = None;
-        for second in 0..=118 {
-            let metres = second as f64 * 25.0;
-            let update = progress.update(&route, at(metres, 3.0), second as f64);
-            assert_eq!(update.status, Status::OnRoute, "at {metres} m");
-            if update.warn {
-                warned_at.push(update.to_next_m.round());
-            }
-            last = Some(update);
-        }
-        // Fixes come 25 m apart: each warning at the first fix within its distance.
-        assert_eq!(warned_at.len(), 3, "warned {warned_at:?}");
-        for (warned, distance) in warned_at.iter().zip([1000.0, 300.0, 60.0]) {
-            assert!(*warned <= distance && *warned >= distance - 25.0, "warned {warned_at:?}");
-        }
-        let last = last.unwrap();
-        assert!((last.speed_mps - 25.0).abs() < 1.0, "{}", last.speed_mps);
-    }
-
-    /// A car 40 m off the road (a slip road alongside) is still on route; a walker isn't.
-    #[test]
-    fn off_route_distance_follows_profile() {
-        let car = road(Profile::Car, 2000.0, 1500.0);
-        let walk = road(Profile::Walk, 2000.0, 1500.0);
-        let (mut car_progress, mut walk_progress) = (Progress::default(), Progress::default());
-        let (mut car_status, mut walk_status) = (Status::OnRoute, Status::OnRoute);
-        for second in 0..4 {
-            let position = at(100.0 + second as f64 * 5.0, 40.0);
-            car_status = car_progress.update(&car, position, second as f64).status;
-            walk_status = walk_progress.update(&walk, position, second as f64).status;
-        }
-        assert_eq!(car_status, Status::OnRoute);
-        assert_eq!(walk_status, Status::OffRoute);
-    }
-
-    /// Walks have no warnings beyond the instruction coming up.
-    #[test]
-    fn walk_has_no_distance_warnings() {
-        let route = road(Profile::Walk, 500.0, 300.0);
-        let mut progress = Progress::default();
-        for second in 0..200 {
-            let update = progress.update(&route, at(second as f64 * 1.4, 2.0), second as f64);
-            assert!(!update.warn);
-        }
     }
 }

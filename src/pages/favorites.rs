@@ -4,6 +4,7 @@
 //! and the transit views keep their state: tapping a departure opens its trip in the drawer
 //! (the page steps aside until the trip is closed), "Show on map" and "Directions" close it.
 
+use crate::components::theme;
 use freya::{icons::lucide, prelude::*};
 use map_component::MapController;
 
@@ -17,12 +18,7 @@ use crate::{
     mobile::{TOUCH, is_back, text_size, use_screen},
 };
 
-const TEXT: Color = Color::from_rgb(32, 33, 36);
-const TEXT_MUTED: Color = Color::from_rgb(95, 99, 104);
-const TEXT_FAINT: Color = Color::from_rgb(140, 144, 150);
 const ACCENT: Color = Color::from_rgb(26, 115, 232);
-const DIVIDER: Color = Color::from_rgb(232, 234, 237);
-const PAGE: Color = Color::from_rgb(246, 247, 249);
 const STAR: Color = Color::from_rgb(242, 153, 0);
 
 /// Maximum width of the centred column holding the cards.
@@ -37,6 +33,7 @@ pub struct FavoritesPage {
 
 impl Component for FavoritesPage {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let favorites = use_consume::<Favorites>();
         let transit = use_consume::<TransitController>();
         let mut page_open = favorites.page_open;
@@ -59,7 +56,7 @@ impl Component for FavoritesPage {
                          departure and save its line from that stop.",
                     )
                     .font_size(text_size(14.0))
-                    .color(TEXT_MUTED)
+                    .color(theme::text_muted())
                     .margin((24.0f32, 0.0f32))
                     .into_element(),
             );
@@ -92,7 +89,7 @@ impl Component for FavoritesPage {
             .width(Size::percent(100.))
             .height(Size::percent(100.))
             .layer(Layer::OverlayLevel(3))
-            .background(PAGE)
+            .background(theme::page())
             .vertical()
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
                 if is_back(&e.key) {
@@ -106,10 +103,10 @@ impl Component for FavoritesPage {
                     .cross_align(Alignment::Center)
                     .spacing(10.0)
                     .padding((14.0 + insets.top, 16.0, 14.0, 16.0))
-                    .background(Color::WHITE)
+                    .background(theme::surface())
                     .border(
                         Border::new()
-                            .fill(DIVIDER)
+                            .fill(theme::divider())
                             .width(1.0)
                             .alignment(BorderAlignment::Inner),
                     )
@@ -118,7 +115,7 @@ impl Component for FavoritesPage {
                             .flat()
                             .maybe(!TOUCH, |button| button.compact())
                             .on_press(move |_: Event<PressEventData>| page_open.set(false))
-                            .child(icon(lucide::arrow_left(), TEXT_MUTED, 18.0)),
+                            .child(icon(lucide::arrow_left(), theme::text_muted(), 18.0)),
                     )
                     .child(icon(lucide::star(), STAR, 18.0))
                     .child(
@@ -126,7 +123,7 @@ impl Component for FavoritesPage {
                             .text("Favorites")
                             .font_size(text_size(18.0))
                             .font_weight(FontWeight::BOLD)
-                            .color(TEXT),
+                            .color(theme::text()),
                     ),
             )
             .child(
@@ -201,7 +198,7 @@ impl FavoritesPage {
             .padding(14.0f32)
             .margin((0.0f32, 0.0f32, 12.0f32, 0.0f32))
             .corner_radius(12.0f32)
-            .background(Color::WHITE)
+            .background(theme::surface())
             .shadow((
                 0.0f32,
                 1.0f32,
@@ -234,7 +231,7 @@ impl FavoritesPage {
                                     .text(favorite.name.clone())
                                     .font_size(text_size(15.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .color(TEXT)
+                                    .color(theme::text())
                                     .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis),
                             )
@@ -242,7 +239,7 @@ impl FavoritesPage {
                                 label()
                                     .text(favorite.kind.clone())
                                     .font_size(text_size(12.0))
-                                    .color(TEXT_FAINT)
+                                    .color(theme::text_faint())
                                     .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis)
                                     .into_element()
@@ -256,7 +253,7 @@ impl FavoritesPage {
                                 let mut remove = remove;
                                 move |_: Event<PressEventData>| remove()
                             })
-                            .child(icon(lucide::trash_2(), TEXT_FAINT, 16.0)),
+                            .child(icon(lucide::trash_2(), theme::text_faint(), 16.0)),
                     ),
             )
             // On their own row: beside the name they left it no width on a phone, cutting the
@@ -298,7 +295,7 @@ fn stop_line_card(stop_line: StopLine, mut favorites: Favorites) -> Element {
         .padding(14.0f32)
         .margin((0.0f32, 0.0f32, 12.0f32, 0.0f32))
         .corner_radius(12.0f32)
-        .background(Color::WHITE)
+        .background(theme::surface())
         .shadow((
             0.0f32,
             1.0f32,
@@ -328,7 +325,7 @@ fn stop_line_card(stop_line: StopLine, mut favorites: Favorites) -> Element {
                                 .text(format!("→ {}", stop_line.headsign))
                                 .font_size(text_size(14.0))
                                 .font_weight(FontWeight::BOLD)
-                                .color(TEXT)
+                                .color(theme::text())
                                 .max_lines(1)
                                 .text_overflow(TextOverflow::Ellipsis),
                         )
@@ -336,7 +333,7 @@ fn stop_line_card(stop_line: StopLine, mut favorites: Favorites) -> Element {
                             label()
                                 .text(format!("from {}", stop_line.stop))
                                 .font_size(text_size(12.0))
-                                .color(TEXT_FAINT),
+                                .color(theme::text_faint()),
                         ),
                 )
                 .child(
@@ -346,7 +343,7 @@ fn stop_line_card(stop_line: StopLine, mut favorites: Favorites) -> Element {
                         .on_press(move |_: Event<PressEventData>| {
                             favorites.toggle_stop_line(remove.clone())
                         })
-                        .child(icon(lucide::trash_2(), TEXT_FAINT, 16.0)),
+                        .child(icon(lucide::trash_2(), theme::text_faint(), 16.0)),
                 ),
         )
         .child(NextTimes {
@@ -377,13 +374,13 @@ fn section_title(svg: Bytes, text: &'static str) -> Element {
         .cross_align(Alignment::Center)
         .spacing(8.0)
         .margin((12.0f32, 4.0f32, 8.0f32, 4.0f32))
-        .child(icon(svg, TEXT_MUTED, 15.0))
+        .child(icon(svg, theme::text_muted(), 15.0))
         .child(
             label()
                 .text(text)
                 .font_size(text_size(13.0))
                 .font_weight(FontWeight::BOLD)
-                .color(TEXT_MUTED),
+                .color(theme::text_muted()),
         )
         .into_element()
 }

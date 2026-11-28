@@ -25,6 +25,9 @@ pub struct OverlayPath {
     pub width: f32,
     /// Dotted, e.g. a walking leg.
     pub dashed: bool,
+    /// Drawn as an arrow: a white shaft cased in `color`, with a head at the last point — the
+    /// turn ahead during navigation.
+    pub arrow: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -48,6 +51,8 @@ pub struct UserLocation {
     pub accuracy_m: Option<f32>,
     /// Heading in degrees clockwise from north, when moving.
     pub bearing: Option<f32>,
+    /// Drawn as navigation's arrow rather than a dot: larger, pointing along `bearing`.
+    pub navigating: bool,
 }
 
 impl UserLocation {
@@ -57,7 +62,14 @@ impl UserLocation {
             lat,
             accuracy_m,
             bearing,
+            navigating: false,
         }
+    }
+
+    /// Drawn as navigation's arrow (see [`Self::navigating`]).
+    pub fn navigating(mut self) -> Self {
+        self.navigating = true;
+        self
     }
 }
 
@@ -73,6 +85,15 @@ pub(crate) fn draw_user_location(
     let center = viewport.world_to_screen(location.point.0, location.point.1);
     let mut paint = Paint::default();
     paint.set_anti_alias(true);
+    // Bearings are from north; north is turned on a turned map.
+    let screen_bearing = location
+        .bearing
+        .map(|bearing| bearing + viewport.screen_angle().to_degrees());
+
+    if location.navigating {
+        draw_navigation_arrow(canvas, center, screen_bearing.unwrap_or(0.0));
+        return;
+    }
 
     if let Some(accuracy) = location.accuracy_m {
         let meters_per_px =
@@ -90,7 +111,7 @@ pub(crate) fn draw_user_location(
         }
     }
 
-    if let Some(bearing) = location.bearing {
+    if let Some(bearing) = screen_bearing {
         // A wedge ahead of the dot, in the direction of travel.
         let (sin, cos) = bearing.to_radians().sin_cos();
         let at = |forward: f32, side: f32| {
@@ -116,6 +137,34 @@ pub(crate) fn draw_user_location(
     canvas.draw_circle(center, 6.5, &paint);
 }
 
+/// Navigation's position marker: a blue arrowhead in a white disc, pointing `bearing` degrees
+/// clockwise from screen-up.
+fn draw_navigation_arrow(
+    canvas: &freya::engine::prelude::Canvas,
+    center: (f32, f32),
+    bearing: f32,
+) {
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true);
+    paint.set_color(SkColor::from_argb(70, 0, 0, 0));
+    canvas.draw_circle((center.0, center.1 + 1.5), 19.0, &paint);
+    paint.set_color(SkColor::WHITE);
+    canvas.draw_circle(center, 18.0, &paint);
+
+    canvas.save();
+    canvas.translate(center);
+    canvas.rotate(bearing, None);
+    let mut arrow = PathBuilder::new();
+    arrow.move_to((0.0, -13.0));
+    arrow.line_to((10.0, 10.0));
+    arrow.line_to((0.0, 5.0));
+    arrow.line_to((-10.0, 10.0));
+    arrow.close();
+    paint.set_color(LOCATION_BLUE);
+    canvas.draw_path(&arrow.detach(), &paint);
+    canvas.restore();
+}
+
 impl OverlayPath {
     pub fn from_lonlat(points: &[(f64, f64)], color: Color, width: f32, dashed: bool) -> Self {
         Self {
@@ -126,7 +175,14 @@ impl OverlayPath {
             color,
             width,
             dashed,
+            arrow: false,
         }
+    }
+
+    /// This path drawn as an arrow (see [`Self::arrow`]).
+    pub fn as_arrow(mut self) -> Self {
+        self.arrow = true;
+        self
     }
 }
 
@@ -159,6 +215,55 @@ impl RouteOverlay {
     }
 }
 
+/// An arrow along `skia_path` (`screen`, its points): a white shaft cased in the path's colour
+/// and a head at the end, pointing along the last stretch.
+fn draw_arrow(
+    canvas: &freya::engine::prelude::Canvas,
+    skia_path: &skia_safe::Path,
+    screen: &[(f32, f32)],
+    path: &OverlayPath,
+    paint: &mut Paint,
+) {
+    let Some(&tip) = screen.last() else {
+        return;
+    };
+    // The head's direction: from the last point at least a head's length back.
+    let head = path.width * 2.4;
+    let Some(&from) = screen
+        .iter()
+        .rev()
+        .find(|p| ((p.0 - tip.0).powi(2) + (p.1 - tip.1).powi(2)).sqrt() >= head * 0.5)
+    else {
+        return;
+    };
+    let (dx, dy) = (tip.0 - from.0, tip.1 - from.1);
+    let length = (dx * dx + dy * dy).sqrt().max(f32::EPSILON);
+    let (ux, uy) = (dx / length, dy / length);
+    // Shaft stops short of the tip, under the head.
+    let base = (tip.0 - ux * head, tip.1 - uy * head);
+    let half = head * 0.8;
+    let mut head_path = PathBuilder::new();
+    head_path.move_to((tip.0 + ux * head * 0.25, tip.1 + uy * head * 0.25));
+    head_path.line_to((base.0 - uy * half, base.1 + ux * half));
+    head_path.line_to((base.0 + uy * half, base.1 - ux * half));
+    head_path.close();
+    let head_path = head_path.detach();
+
+    let casing = SkColor::from(path.color);
+    paint.set_style(PaintStyle::Stroke);
+    paint.set_stroke_width(path.width + 4.0);
+    paint.set_color(casing);
+    canvas.draw_path(skia_path, paint);
+    paint.set_stroke_width(3.0);
+    canvas.draw_path(&head_path, paint);
+    paint.set_stroke_width(path.width);
+    paint.set_color(SkColor::WHITE);
+    canvas.draw_path(skia_path, paint);
+    paint.set_style(PaintStyle::Fill);
+    canvas.draw_path(&head_path, paint);
+    paint.set_style(PaintStyle::Stroke);
+}
+
 pub(crate) fn draw_overlay(
     canvas: &freya::engine::prelude::Canvas,
     overlay: &RouteOverlay,
@@ -171,7 +276,8 @@ pub(crate) fn draw_overlay(
     paint.set_stroke_join(PaintJoin::Round);
 
     for path in &overlay.paths {
-        let mut points = viewport.shape_to_screen(&path.points).into_iter();
+        let screen = viewport.shape_to_screen(&path.points);
+        let mut points = screen.iter().copied();
         let Some(first) = points.next() else {
             continue;
         };
@@ -182,7 +288,9 @@ pub(crate) fn draw_overlay(
         }
         let skia_path = builder.detach();
 
-        if path.dashed {
+        if path.arrow {
+            draw_arrow(canvas, &skia_path, &screen, path, &mut paint);
+        } else if path.dashed {
             paint.set_path_effect(PathEffect::dash(&[0.1, path.width * 2.2], 0.0));
             paint.set_stroke_width(path.width);
             paint.set_color(SkColor::from(path.color));

@@ -156,6 +156,30 @@ pub fn keep_screen_on(on: bool) {
     let _ = on;
 }
 
+/// A short, soft chime (Android), e.g. going over the speed limit. No-op on desktop.
+pub fn chime() {
+    #[cfg(target_os = "android")]
+    if let Err(e) = call_activity("chime", "()V", &[]) {
+        log::warn!("chime failed: {e}");
+    }
+}
+
+/// Guidance under way (Android): `Some(text)` runs it as a foreground service, with `text`
+/// (the next instruction) in its notification — so location keeps coming with the app in the
+/// background or the screen off — and updates the text; `None` ends it. No-op on desktop.
+pub fn set_guidance(text: Option<&str>) {
+    #[cfg(target_os = "android")]
+    if let Err(e) = call_activity(
+        "setGuidance",
+        "(ZLjava/lang/String;)V",
+        &[Arg::Bool(text.is_some()), Arg::Str(text.unwrap_or(""))],
+    ) {
+        log::warn!("set_guidance failed: {e}");
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = text;
+}
+
 /// Kinds of haptic feedback, mapped to Android's `HapticFeedbackConstants` in `MainActivity`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Haptic {

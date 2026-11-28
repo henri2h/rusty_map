@@ -2,6 +2,7 @@
 //! tapping the map — then Transitous itineraries, the selected one detailed leg by leg and
 //! drawn on the map.
 
+use crate::components::theme;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use freya::{icons::lucide, prelude::*};
@@ -11,7 +12,10 @@ use map_component::util::{tiles::background_delay, viewport::center_to_lonlat};
 
 use crate::components::{
     favorites::Favorites,
-    navigation::{route::Profile, ui::RoutePreview},
+    navigation::{
+        route::{Profile, RouteOptions},
+        ui::RoutePreview,
+    },
     place::humanize,
     search::favorite_chip,
     search::util::search::{self, SearchResult},
@@ -20,11 +24,13 @@ use crate::components::{
 
 use super::{
     api,
-    controller::{END_COLOR, Endpoint, Field, START_COLOR, TransitController, TravelMode},
+    controller::{
+        END_COLOR, Endpoint, Field, START_COLOR, STOP_COLOR, TransitController, TravelMode,
+    },
     journey::{self, Itinerary},
     trip::{self, TripDetail, journey_overlay},
     ui::{
-        ACCENT, DIVIDER, LINK, TEXT, TEXT_FAINT, TEXT_MUTED, diff_key, icon, show_on_map,
+        ACCENT, LINK, diff_key, icon, show_on_map,
         status_line,
     },
     when::{When, WhenPicker},
@@ -56,11 +62,26 @@ pub struct Planner {}
 
 impl Component for Planner {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let mut transit = use_consume::<TransitController>();
+        let route_options = transit.route_options;
+        // Opened for a destination before a fix came: the first one is the start.
+        let reading = crate::location::use_reading();
+        use_side_effect({
+            let mut transit = transit.clone();
+            move || match *reading.read() {
+                crate::location::Reading::Fix(fix) => transit.start_here(fix),
+                crate::location::Reading::Unavailable => {
+                    transit.start_awaits_location.set_if_modified(false)
+                }
+                crate::location::Reading::None => {}
+            }
+        });
         // In the compact layout's bottom sheet, its grab bar (pull down) and back close it.
         let compact = use_screen().compact;
         let from = transit.from.read().clone();
         let to = transit.to.read().clone();
+        let stops = transit.stops.read().clone();
         let active = *transit.active_field.read();
         let picking = *transit.picking.read();
         let shortcuts = favorite_shortcuts(&transit);
@@ -95,14 +116,14 @@ impl Component for Planner {
                                 let mut transit = transit.clone();
                                 move |_: Event<PressEventData>| transit.close_planner()
                             })
-                            .child(icon(lucide::arrow_left(), TEXT_MUTED, 18.0))
+                            .child(icon(lucide::arrow_left(), theme::text_muted(), 18.0))
                     }))
                     .child(
                         label()
                             .text("Directions")
                             .font_size(text_size(17.0))
                             .font_weight(FontWeight::BOLD)
-                            .color(TEXT),
+                            .color(theme::text()),
                     ),
             )
             .child(
@@ -123,19 +144,50 @@ impl Component for Planner {
                                 active: active == Field::From,
                                 picking: picking && active == Field::From,
                             })
+                            // Public transport plans from one end to the other only.
+                            .children(
+                                stops
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|_| mode != TravelMode::Transit)
+                                    .map(|(index, stop)| {
+                                        stop_row(&transit, index, stop.clone(), active, picking)
+                                    }),
+                            )
                             .child(EndpointField {
                                 field: Field::To,
                                 endpoint: to.clone(),
                                 active: active == Field::To,
                                 picking: picking && active == Field::To,
-                            }),
+                            })
+                            .maybe_child((mode != TravelMode::Transit).then(|| {
+                                let mut transit = transit.clone();
+                                rect()
+                                    .horizontal()
+                                    .cross_align(Alignment::Center)
+                                    .spacing(6.0)
+                                    .padding((tap_padding(2.0), 6.0))
+                                    .cursor(CursorIcon::Pointer)
+                                    .on_press(move |_: Event<PressEventData>| {
+                                        haptic(Haptic::Press);
+                                        transit.add_stop();
+                                    })
+                                    .child(icon(lucide::plus(), theme::accent(), 16.0))
+                                    .child(
+                                        label()
+                                            .text("Add stop")
+                                            .font_size(text_size(13.0))
+                                            .color(theme::accent()),
+                                    )
+                                    .into_element()
+                            })),
                     )
                     .child(
                         Button::new()
                             .flat()
                             .maybe(!TOUCH, |button| button.compact())
                             .on_press(move |_: Event<PressEventData>| transit.swap_endpoints())
-                            .child(icon(lucide::arrow_up_down(), TEXT_MUTED, 18.0)),
+                            .child(icon(lucide::arrow_up_down(), theme::text_muted(), 18.0)),
                     ),
             )
             .maybe_child(shortcuts)
@@ -143,11 +195,12 @@ impl Component for Planner {
                 label()
                     .text(hint)
                     .font_size(text_size(12.0))
-                    .color(TEXT_FAINT)
+                    .color(theme::text_faint())
                     .margin((8.0f32, 0.0f32, 0.0f32, 4.0f32))
                     .into_element()
             }))
             .child(mode_tabs(mode_state, mode))
+            .maybe_child((mode == TravelMode::Car).then(|| avoid_chips(route_options)))
             // A walk, a ride or a drive leaves now: no departure time to pick.
             .maybe_child((mode == TravelMode::Transit).then(|| {
                 rect()
@@ -183,13 +236,56 @@ impl Component for Planner {
                             // Clear of the mode tabs: no departure-time row between them here,
                             // as there is for transit.
                             .padding((16.0f32, 0.0f32, 0.0f32, 0.0f32))
-                            .child(RoutePreview { from, to, profile })
+                            .child(RoutePreview {
+                                from,
+                                to,
+                                stops: stops.iter().flatten().cloned().collect(),
+                                profile,
+                                options: *route_options.read(),
+                            })
                             .into_element(),
                     )
                 }
                 _ => None,
             })
     }
+}
+
+/// A stop's field, with a ✕ to drop it.
+fn stop_row(
+    transit: &TransitController,
+    index: usize,
+    stop: Option<Endpoint>,
+    active: Field,
+    picking: bool,
+) -> Element {
+    let mut transit = transit.clone();
+    let field = Field::Stop(index);
+    rect()
+        .horizontal()
+        .content(Content::flex())
+        .width(Size::fill())
+        .cross_align(Alignment::Center)
+        .spacing(4.0)
+        .child(
+            rect().width(Size::flex(1.0)).child(EndpointField {
+                field,
+                endpoint: stop,
+                active: active == field,
+                picking: picking && active == field,
+            }),
+        )
+        .child(
+            Button::new()
+                .flat()
+                .maybe(!TOUCH, |button| button.compact())
+                .on_press(move |_: Event<PressEventData>| {
+                    haptic(Haptic::Press);
+                    transit.remove_stop(index);
+                })
+                .child(icon(lucide::x(), theme::text_muted(), 16.0)),
+        )
+        .into_element()
 }
 
 /// Transit / Walk / Bike / Drive, side by side: how the journey is planned.
@@ -199,7 +295,7 @@ fn mode_tabs(mut state: State<TravelMode>, current: TravelMode) -> Element {
         let (background, foreground) = if selected {
             (ACCENT, Color::WHITE)
         } else {
-            (Color::from_rgb(244, 246, 248), TEXT_MUTED)
+            (theme::surface_alt(), theme::text_muted())
         };
         rect()
             .width(Size::flex(1.0))
@@ -237,6 +333,64 @@ fn mode_tabs(mut state: State<TravelMode>, current: TravelMode) -> Element {
         .child(tab(TravelMode::Walk, lucide::footprints(), "Walk"))
         .child(tab(TravelMode::Bike, lucide::bike(), "Bike"))
         .child(tab(TravelMode::Car, lucide::car(), "Drive"))
+        .into_element()
+}
+
+/// Driving: what to keep off, as toggles — remembered, and the route re-planned on a change.
+fn avoid_chips(mut options: State<RouteOptions>) -> Element {
+    let current = *options.read();
+    let chip = |label_text: &'static str, on: bool, toggle: fn(&mut RouteOptions)| {
+        let (background, foreground, border) = if on {
+            (theme::accent_tint(), ACCENT, ACCENT)
+        } else {
+            (theme::surface(), theme::text_muted(), theme::divider())
+        };
+        rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(4.0)
+            .padding((tap_padding(4.0), 10.0))
+            .corner_radius(14.0f32)
+            .background(background)
+            .border(
+                Border::new()
+                    .fill(border)
+                    .width(1.0)
+                    .alignment(BorderAlignment::Inner),
+            )
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_: Event<PressEventData>| {
+                haptic(Haptic::Toggle);
+                let mut next = *options.peek();
+                toggle(&mut next);
+                next.save();
+                options.set(next);
+            })
+            .maybe_child(on.then(|| icon(lucide::check(), foreground, 13.0).into_element()))
+            .child(
+                label()
+                    .text(label_text)
+                    .font_size(text_size(12.0))
+                    .color(foreground),
+            )
+            .into_element()
+    };
+    rect()
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(6.0)
+        .margin((10.0f32, 0.0f32, 0.0f32, 2.0f32))
+        .child(
+            label()
+                .text("Avoid")
+                .font_size(text_size(12.0))
+                .color(theme::text_faint()),
+        )
+        .child(chip("Tolls", current.avoid_tolls, |o| o.avoid_tolls = !o.avoid_tolls))
+        .child(chip("Motorways", current.avoid_motorways, |o| {
+            o.avoid_motorways = !o.avoid_motorways
+        }))
+        .child(chip("Ferries", current.avoid_ferries, |o| o.avoid_ferries = !o.avoid_ferries))
         .into_element()
 }
 
@@ -284,6 +438,7 @@ struct EndpointField {
 
 impl Component for EndpointField {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let transit = use_consume::<TransitController>();
         let query = use_state({
             let name = self.endpoint.as_ref().map(|e| e.name.clone());
@@ -321,11 +476,18 @@ impl Component for EndpointField {
             }
         };
 
+        // The device's position shows as such: the location control's icon, in its blue.
+        let here = self.endpoint.as_ref().is_some_and(Endpoint::is_here);
         let (dot_svg, dot_color, placeholder) = match field {
+            _ if here => (lucide::locate_fixed(), ACCENT, "Start"),
+            Field::From if *transit.start_awaits_location.read() => {
+                (lucide::locate(), ACCENT, "Finding your location…")
+            }
             Field::From => (lucide::circle_dot(), START_COLOR, "Start"),
             Field::To => (lucide::map_pin(), END_COLOR, "Destination"),
+            Field::Stop(_) => (lucide::circle(), STOP_COLOR, "Stop"),
         };
-        let border = if self.active { ACCENT } else { DIVIDER };
+        let border = if self.active { ACCENT } else { theme::divider() };
 
         let suggestions: Vec<Element> = results
             .read()
@@ -360,7 +522,7 @@ impl Component for EndpointField {
                                 label()
                                     .text(result.title().to_string())
                                     .font_size(text_size(13.0))
-                                    .color(TEXT)
+                                    .color(theme::text())
                                     .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis),
                             )
@@ -368,7 +530,7 @@ impl Component for EndpointField {
                                 label()
                                     .text(subtitle)
                                     .font_size(text_size(11.0))
-                                    .color(TEXT_MUTED)
+                                    .color(theme::text_muted())
                                     .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis)
                                     .into_element()
@@ -439,7 +601,7 @@ impl Component for EndpointField {
                                 } else if self.active {
                                     ACCENT
                                 } else {
-                                    TEXT_FAINT
+                                    theme::text_faint()
                                 },
                                 16.0,
                             ))
@@ -453,10 +615,10 @@ impl Component for EndpointField {
                         .margin((4.0f32, 0.0f32, 0.0f32, 0.0f32))
                         .padding(4.0f32)
                         .corner_radius(10.0f32)
-                        .background(Color::WHITE)
+                        .background(theme::surface())
                         .border(
                             Border::new()
-                                .fill(DIVIDER)
+                                .fill(theme::divider())
                                 .width(1.0)
                                 .alignment(BorderAlignment::Inner),
                         )
@@ -466,7 +628,12 @@ impl Component for EndpointField {
     }
 
     fn render_key(&self) -> DiffKey {
-        diff_key((self.field == Field::From, endpoint_key(&self.endpoint)))
+        let field = match self.field {
+            Field::From => 0,
+            Field::To => 1,
+            Field::Stop(index) => 2 + index,
+        };
+        diff_key((field, endpoint_key(&self.endpoint)))
     }
 }
 
@@ -488,6 +655,7 @@ struct Itineraries {
 
 impl Component for Itineraries {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         // The sheet's scroll position, for its pull-to-close (see `SheetScroll`).
         let scroll = use_consume::<SheetScroll>();
         // Below full height on a phone, dragging the list moves the sheet instead.
@@ -550,11 +718,11 @@ impl Component for Itineraries {
         let body: Vec<Element> = match &*state.read() {
             PlanLoad::Loading => (0..3).map(|_| trip::placeholder_card()).collect(),
             PlanLoad::Failed => vec![status_line(
-                icon(lucide::circle_alert(), TEXT_FAINT, 16.0).into_element(),
+                icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
                 "Couldn't plan this journey",
             )],
             PlanLoad::Ready(itineraries) if itineraries.is_empty() => vec![status_line(
-                icon(lucide::circle_alert(), TEXT_FAINT, 16.0).into_element(),
+                icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
                 "No public transport route found",
             )],
             PlanLoad::Ready(itineraries) => {

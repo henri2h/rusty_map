@@ -17,7 +17,7 @@ use super::util::{
     renderer::CompiledTile,
     sprites::SpriteSheet,
     tiles::TileKey,
-    viewport::Viewport,
+    viewport::{MapRotation, Viewport},
 };
 
 /// Target frame time. The label pass draws fewer labels once a frame has already spent this much
@@ -44,6 +44,10 @@ pub fn paint_map(
     style: &Arc<StyleSpec>,
     center: CursorPoint,
     zoom_val: f32,
+    // The map's turn, see `MapController::rotation`.
+    rotation: Option<MapRotation>,
+    // Points-of-interest icons drawn, see `MapController::pois`.
+    show_pois: bool,
     placed_labels: &RefCell<Vec<PlacedLabel>>,
     label_animator: &RefCell<LabelAnimator>,
     sprite_sheet: Option<Rc<SpriteSheet>>,
@@ -56,7 +60,10 @@ pub fn paint_map(
 ) {
     let time_start = time::Instant::now();
     let zoom = zoom_val as f64;
-    let viewport = Viewport::new(center, zoom_val, style.max_real_zoom);
+    let viewport = Viewport::new(center, zoom_val, style.max_real_zoom).rotated(rotation);
+    let screen_size = Size2D::new(context.size.width, context.size.height);
+    // What the screen shows of map space: the screen itself, or more when turned.
+    let map_area = viewport.map_area(screen_size);
 
     for layer in &style.layers {
         if let StyleLayer::Background(bg) = layer {
@@ -69,8 +76,7 @@ pub fn paint_map(
         }
     }
 
-    let (tile_x_min, tile_x_max, tile_y_min, tile_y_max) =
-        viewport.tile_range(Size2D::new(context.size.width, context.size.height));
+    let (tile_x_min, tile_x_max, tile_y_min, tile_y_max) = viewport.tile_range(screen_size);
     let image_paint = Paint::default();
 
     // `get` (not `peek`) so tiles currently on screen count as recently used and aren't the first
@@ -95,6 +101,16 @@ pub fn paint_map(
     // ancestor more than once, each copy with its labels.
     let mut label_ancestors_seen: rustc_hash::FxHashSet<(u32, i64, u32)> =
         rustc_hash::FxHashSet::default();
+
+    // Tiles are laid out in map space; a turned map draws them all under one turned canvas.
+    let turned = viewport.canvas_rotation();
+    if let Some(((pivot_x, pivot_y), degrees)) = turned {
+        let canvas = canvas_of(context);
+        canvas.save();
+        canvas.translate((pivot_x, pivot_y));
+        canvas.rotate(degrees, None);
+        canvas.translate((-pivot_x, -pivot_y));
+    }
 
     for tile_y in tile_y_min..tile_y_max {
         for tile_x in tile_x_min..tile_x_max {
@@ -139,6 +155,7 @@ pub fn paint_map(
                             zoom_dep_bucket(zoom_val),
                             (screen_x, screen_y),
                             viewport.tile_px,
+                            map_area,
                             &image_paint,
                             zoom_dep_cache,
                         ));
@@ -274,8 +291,13 @@ pub fn paint_map(
         }
     }
 
+    if turned.is_some() {
+        canvas_of(context).restore();
+    }
+
     // Trip/journey overlay: over the tiles, under the labels so stop and street names stay
-    // readable.
+    // readable. Placed on screen point by point (turned with the map), not under the canvas
+    // turn: its stop rings stay round, and its widths screen-sized.
     if let Some(overlay) = route_overlay {
         crate::overlay::draw_overlay(canvas_of(context), overlay, &viewport);
     }
@@ -287,32 +309,52 @@ pub fn paint_map(
     let frame_hot = time_start.elapsed() >= FRAME_BUDGET;
     let mut candidates = Vec::new();
 
+    // Collected in map space over the whole area the screen shows (shifted so it starts at 0,
+    // as the culling expects), then turned onto the screen; text stays upright.
+    let (area_x, area_y) = (map_area.0, map_area.1);
     for (tile, tile_screen_x, tile_screen_y, tile_px) in &label_tiles {
         labels::collect_candidates(
             &tile.labels,
             style,
             zoom,
-            *tile_screen_x,
-            *tile_screen_y,
+            *tile_screen_x - area_x,
+            *tile_screen_y - area_y,
             *tile_px,
-            context.size.width,
-            context.size.height,
+            map_area.2 - area_x,
+            map_area.3 - area_y,
             None,
             &mut candidates,
         );
     }
+    let screen_angle = viewport.screen_angle();
+    for candidate in &mut candidates {
+        let (x, y) = viewport.to_screen_space((
+            candidate.screen_x + area_x,
+            candidate.screen_y + area_y,
+        ));
+        candidate.screen_x = x;
+        candidate.screen_y = y;
+        if screen_angle != 0.0 && candidate.avail_px != f32::MAX {
+            let turned = (candidate.angle + screen_angle + std::f32::consts::PI)
+                .rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            candidate.angle = crate::util::renderer::readable_angle(turned);
+        }
+    }
 
     // POI icon candidates: same projection as labels, only at street-level zooms.
     let mut icon_candidates: Vec<IconCandidate> = Vec::new();
-    if zoom >= style.icon_min_zoom && sprite_sheet.is_some() {
+    if show_pois && zoom >= style.icon_min_zoom && sprite_sheet.is_some() {
         for (tile, tile_screen_x, tile_screen_y, tile_px) in &label_tiles {
             for poi in &tile.pois {
                 // The neighbour tile's (see `labels::in_tile`).
                 if !labels::in_tile(poi.x, poi.y) {
                     continue;
                 }
-                let screen_x = tile_screen_x + poi.x * tile_px;
-                let screen_y = tile_screen_y + poi.y * tile_px;
+                let (screen_x, screen_y) = viewport.to_screen_space((
+                    tile_screen_x + poi.x * tile_px,
+                    tile_screen_y + poi.y * tile_px,
+                ));
                 if screen_x < -32.0
                     || screen_y < -32.0
                     || screen_x > context.size.width + 32.0
@@ -503,13 +545,13 @@ fn draw_cells(
     bucket: i32,
     (screen_x, screen_y): (f32, f32),
     tile_px: f32,
+    map_area: (f32, f32, f32, f32),
     paint: &Paint,
     zoom_dep_cache: &ZoomDepCache,
 ) -> CellStats {
     let mut stats = CellStats::default();
     let cell = tile_px / (1u32 << level) as f32;
-    let viewport_size = Size2D::new(context.size.width, context.size.height);
-    for (cx, cy) in visible_cells(screen_x, screen_y, tile_px, level, viewport_size) {
+    for (cx, cy) in visible_cells(screen_x, screen_y, tile_px, level, map_area) {
         let dest = Rect::from_xywh(cx as f32 * cell, cy as f32 * cell, cell, cell);
         canvas_of(context).save();
         canvas_of(context).clip_rect(dest, None, None);

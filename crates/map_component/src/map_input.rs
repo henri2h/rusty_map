@@ -12,7 +12,7 @@ use super::util::{
     labels::PlacedLabel,
     poi_lookup,
     renderer::TransitLine,
-    viewport::{Viewport, world_to_lonlat, wrap_center},
+    viewport::{MapRotation, Viewport, world_to_lonlat, wrap_center},
 };
 
 /// All the hook state `render()` creates that the input handlers below need to close over.
@@ -66,6 +66,8 @@ const LINE_HIT_RADIUS_PX: f32 = 10.0;
 pub struct MapInputState {
     pub center: State<CursorPoint>,
     pub zoom: State<f32>,
+    /// The map's turn: drags, taps and zooms are read through it.
+    pub rotation: State<Option<MapRotation>>,
     pub initial_center: State<Option<CursorPoint>>,
     pub initial_touch: State<CursorPoint>,
     pub viewport_size: State<torin::geometry::Area>,
@@ -114,6 +116,7 @@ pub struct MapHover {
 }
 
 pub fn build_on_mouse_move(s: &MapInputState) -> impl FnMut(Event<MouseEventData>) + 'static {
+    let rotation = s.rotation;
     let tile_cache = s.tile_cache.clone();
     let zoom_dep_cache = s.zoom_dep_cache.clone();
     let style = s.style.clone();
@@ -145,7 +148,7 @@ pub fn build_on_mouse_move(s: &MapInputState) -> impl FnMut(Event<MouseEventData
 
             if let Some(handler) = &on_hover {
                 let viewport =
-                    Viewport::new(*center.peek(), *zoom.peek(), style.borrow().max_real_zoom);
+                    Viewport::new(*center.peek(), *zoom.peek(), style.borrow().max_real_zoom).rotated(*rotation.peek());
                 let (world_x, world_y) = viewport.screen_to_world(pos.x as f32, pos.y as f32);
                 let (lon, lat) = world_to_lonlat(world_x, world_y);
                 handler.call(Some(MapHover {
@@ -187,7 +190,7 @@ pub fn build_on_mouse_move(s: &MapInputState) -> impl FnMut(Event<MouseEventData
 
             let zoom_val = *zoom.peek();
             let delta = pos - *initial_touch.read();
-            let center_delta = Viewport::new(initial, zoom_val, style.borrow().max_real_zoom)
+            let center_delta = Viewport::new(initial, zoom_val, style.borrow().max_real_zoom).rotated(*rotation.peek())
                 .pixels_to_center_delta(delta.x, delta.y);
             center.set(wrap_center(CursorPoint::new(
                 initial.x - center_delta.x,
@@ -229,6 +232,7 @@ pub fn build_on_global_pointer_up(
     s: &MapInputState,
     gesture: Rc<RefCell<TouchGesture>>,
 ) -> impl FnMut(Event<PointerEventData>) + 'static {
+    let rotation = s.rotation;
     let placed_labels = s.placed_labels.clone();
     let mut initial_center = s.initial_center;
     let initial_touch = s.initial_touch;
@@ -273,7 +277,7 @@ pub fn build_on_global_pointer_up(
             // Drag release: apply the final pointer position — the pan throttle in
             // `on_mouse_move` may have dropped the last few moves, leaving the map short of
             // where it was let go.
-            let center_delta = Viewport::new(initial, *zoom.peek(), style.borrow().max_real_zoom)
+            let center_delta = Viewport::new(initial, *zoom.peek(), style.borrow().max_real_zoom).rotated(*rotation.peek())
                 .pixels_to_center_delta(pos.x - start.x, pos.y - start.y);
             center.set(wrap_center(CursorPoint::new(
                 initial.x - center_delta.x,
@@ -286,7 +290,7 @@ pub fn build_on_global_pointer_up(
         if event.button() == Some(MouseButton::Right) {
             if let Some(handler) = &on_map_tapped {
                 let viewport =
-                    Viewport::new(*center.peek(), *zoom.peek(), style.borrow().max_real_zoom);
+                    Viewport::new(*center.peek(), *zoom.peek(), style.borrow().max_real_zoom).rotated(*rotation.peek());
                 let (world_x, world_y) = viewport.screen_to_world(pos.x as f32, pos.y as f32);
                 let (lon, lat) = world_to_lonlat(world_x, world_y);
                 handler.call(MapTap {
@@ -304,7 +308,7 @@ pub fn build_on_global_pointer_up(
                 continue;
             };
             let zoom = *zoom.peek();
-            let viewport = Viewport::new(*center.peek(), zoom, style.borrow().max_real_zoom);
+            let viewport = Viewport::new(*center.peek(), zoom, style.borrow().max_real_zoom).rotated(*rotation.peek());
             // Hit-tested first, not in the `if let`: its temporaries (a `zoom.peek()` guard)
             // would live through the handler, and a search pin's handler flies the map there,
             // writing `zoom` — "already borrowed" panic.
@@ -316,7 +320,7 @@ pub fn build_on_global_pointer_up(
         }
         if let Some(handler) = &on_item_tapped {
             let viewport =
-                Viewport::new(*center.peek(), *zoom.peek(), style.borrow().max_real_zoom);
+                Viewport::new(*center.peek(), *zoom.peek(), style.borrow().max_real_zoom).rotated(*rotation.peek());
             let hit =
                 crate::overlay::item_at(&layers.peek(), &viewport, pos.x as f32, pos.y as f32);
             if let Some(hit) = hit {
@@ -339,7 +343,7 @@ pub fn build_on_global_pointer_up(
             match hit {
                 Some(hit) => {
                     let viewport =
-                        Viewport::new(*center.peek(), *zoom.peek(), style.borrow().max_real_zoom);
+                        Viewport::new(*center.peek(), *zoom.peek(), style.borrow().max_real_zoom).rotated(*rotation.peek());
                     let hit_x = (hit.rect.left + hit.rect.right) / 2.0;
                     let hit_y = (hit.rect.top + hit.rect.bottom) / 2.0;
                     let (world_x, world_y) = viewport.screen_to_world(hit_x, hit_y);
@@ -369,7 +373,7 @@ pub fn build_on_global_pointer_up(
                 }
                 None => {
                     let style = style.borrow().clone();
-                    let viewport = Viewport::new(*center.peek(), *zoom.peek(), style.max_real_zoom);
+                    let viewport = Viewport::new(*center.peek(), *zoom.peek(), style.max_real_zoom).rotated(*rotation.peek());
                     let (world_x, world_y) = viewport.screen_to_world(pos.x as f32, pos.y as f32);
                     let (lon, lat) = world_to_lonlat(world_x, world_y);
 
@@ -460,6 +464,7 @@ pub fn build_on_touch(
     s: &MapInputState,
     gesture: Rc<RefCell<TouchGesture>>,
 ) -> impl FnMut(Event<TouchEventData>) + 'static {
+    let rotation = s.rotation;
     let tile_cache = s.tile_cache.clone();
     let zoom_dep_cache = s.zoom_dep_cache.clone();
     let style = s.style.clone();
@@ -549,15 +554,16 @@ pub fn build_on_touch(
                         super::util::viewport::max_zoom_ui(max_real_zoom),
                     );
                 // Zoom around where the pinch started, then follow the midpoint's travel.
-                let zoomed = Viewport::zoom_around(
+                let zoomed = Viewport::zoom_around_rotated(
                     pinch.center,
                     pinch.zoom,
                     new_zoom,
                     pinch.midpoint,
                     max_real_zoom,
+                    *rotation.peek(),
                 );
                 let mid = midpoint(*a, *b);
-                let pan = Viewport::new(zoomed, new_zoom, max_real_zoom)
+                let pan = Viewport::new(zoomed, new_zoom, max_real_zoom).rotated(*rotation.peek())
                     .pixels_to_center_delta(mid.x - pinch.midpoint.x, mid.y - pinch.midpoint.y);
                 (
                     CursorPoint::new(zoomed.x - pan.x, zoomed.y - pan.y),
@@ -570,7 +576,7 @@ pub fn build_on_touch(
                 };
                 let zoom_val = *zoom.peek();
                 let delta = pos - *initial_touch.peek();
-                let pan = Viewport::new(initial, zoom_val, max_real_zoom)
+                let pan = Viewport::new(initial, zoom_val, max_real_zoom).rotated(*rotation.peek())
                     .pixels_to_center_delta(delta.x, delta.y);
                 (
                     CursorPoint::new(initial.x - pan.x, initial.y - pan.y),
@@ -608,6 +614,7 @@ const WHEEL_NOTCH_ZOOM: f32 = 0.5;
 const WHEEL_LINE_PX: f32 = 53.0;
 
 pub fn build_on_wheel(s: &MapInputState) -> impl FnMut(Event<WheelEventData>) + 'static {
+    let rotation = s.rotation;
     let tile_cache = s.tile_cache.clone();
     let zoom_dep_cache = s.zoom_dep_cache.clone();
     let style = s.style.clone();
@@ -634,12 +641,13 @@ pub fn build_on_wheel(s: &MapInputState) -> impl FnMut(Event<WheelEventData>) + 
         // Compute into a local before `set`: `peek`'s read guard lives to the end of
         // the statement, and `set` inside the same expression would try to take the
         // write borrow while it's still held (runtime panic, not a compile error).
-        let new_center = Viewport::zoom_around(
+        let new_center = Viewport::zoom_around_rotated(
             *center.peek(),
             old_zoom,
             new_zoom,
             e.element_location,
             max_real_zoom,
+            *rotation.peek(),
         );
         let new_center = wrap_center(new_center);
         center.set(new_center);
@@ -700,6 +708,8 @@ fn hit_transit_line(
     pos: (f32, f32),
 ) -> Option<LineHit> {
     let cache = tile_cache.borrow();
+    // Tiles are laid out in map space: the tap too.
+    let pos = viewport.to_map_space(pos);
     let margin = LINE_HIT_RADIUS_PX / viewport.tile_px;
     // Rank (no routes, bus, distance) — lower is better: a line naming its routes, then rail over
     // the bus lines running in the streets around it — then the line, its hit polyline, and
@@ -747,10 +757,10 @@ fn hit_transit_line(
         path: polyline
             .iter()
             .map(|(x, y)| {
-                let (world_x, world_y) = viewport.screen_to_world(
+                let (world_x, world_y) = viewport.map_to_world((
                     origin.0 + x * viewport.tile_px,
                     origin.1 + y * viewport.tile_px,
-                );
+                ));
                 world_to_lonlat(world_x, world_y)
             })
             .collect(),

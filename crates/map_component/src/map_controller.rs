@@ -16,7 +16,8 @@ use crate::{
         sprites::SpriteSheet,
         tiles::background_delay,
         viewport::{
-            Viewport, lonlat_to_center, max_zoom_ui, nearest_copy, world_to_lonlat, wrap_center,
+            MapRotation, Viewport, lonlat_to_center, max_zoom_ui, nearest_copy, world_to_lonlat,
+            wrap_center,
         },
     },
 };
@@ -62,6 +63,9 @@ pub struct MapController {
     pub center: State<CursorPoint>,
     pub zoom: State<f32>,
     pub viewport_size: State<Area>,
+    /// The map turned on screen (heading-up navigation); `None` is north-up. See
+    /// [`MapRotation`] and [`Self::set_rotation`].
+    pub rotation: State<Option<MapRotation>>,
 
     /// Zoom-independent world position (see `Viewport::screen_to_world`) of a dropped pin drawn
     /// each frame by the paint loop; set by the host app (e.g. for a geocoded search result).
@@ -70,6 +74,11 @@ pub struct MapController {
     /// Public-transport overlay on/off (see `style::transit::with_transit`). The map re-styles
     /// itself when this changes.
     pub transit: State<bool>,
+    /// Night mode: the dark style (see `map_style_loader::NIGHT_STYLE_URL`), loaded the first
+    /// time it's asked for. The map re-styles itself when this changes.
+    pub night: State<bool>,
+    /// Points of interest drawn as icons (on by default); off keeps a navigating map calm.
+    pub pois: State<bool>,
 
     /// Trip/journey drawn over the map (see [`RouteOverlay`]); `None` draws nothing.
     pub route_overlay: State<Option<Rc<RouteOverlay>>>,
@@ -103,9 +112,12 @@ impl PartialEq for MapController {
     fn eq(&self, other: &Self) -> bool {
         self.center == other.center
             && self.zoom == other.zoom
+            && self.rotation == other.rotation
             && self.viewport_size == other.viewport_size
             && self.marker_world == other.marker_world
             && self.transit == other.transit
+            && self.night == other.night
+            && self.pois == other.pois
             && self.route_overlay == other.route_overlay
             && self.markers == other.markers
             && self.pins == other.pins
@@ -128,8 +140,11 @@ impl MapController {
                 / 2.0
         });
         let viewport_size = use_state(Area::default);
+        let rotation = use_state::<Option<MapRotation>>(|| None);
         let marker_world = use_state::<Option<(f64, f64)>>(|| None);
         let transit = use_state(|| false);
+        let night = use_state(|| false);
+        let pois = use_state(|| true);
         let route_overlay = use_state::<Option<Rc<RouteOverlay>>>(|| None);
         let markers = use_state::<Option<Rc<MarkerSet>>>(|| None);
         let pins = use_state::<Option<Rc<MarkerSet>>>(|| None);
@@ -146,8 +161,11 @@ impl MapController {
             center,
             zoom,
             viewport_size,
+            rotation,
             marker_world,
             transit,
+            night,
+            pois,
             route_overlay,
             markers,
             pins,
@@ -221,6 +239,29 @@ impl MapController {
     /// read when framing, not drawn from.
     pub fn set_covered(&self, covered: Insets) {
         self.covered.set(covered);
+    }
+
+    /// Points-of-interest icons on or off (see [`Self::pois`]).
+    pub fn set_pois(&mut self, on: bool) {
+        if *self.pois.peek() != on {
+            self.pois.set(on);
+            self.platform.request_redraw();
+        }
+    }
+
+    /// Night mode on or off (see [`Self::night`]).
+    pub fn set_night(&mut self, night: bool) {
+        if *self.night.peek() != night {
+            self.night.set(night);
+        }
+    }
+
+    /// Turns the map (`Some`) or puts north back up (`None`).
+    pub fn set_rotation(&mut self, rotation: Option<MapRotation>) {
+        if *self.rotation.peek() != rotation {
+            self.rotation.set(rotation);
+            self.platform.request_redraw();
+        }
     }
 
     /// What [`Self::set_covered`] last recorded.

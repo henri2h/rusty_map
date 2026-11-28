@@ -6,7 +6,15 @@ import android.app.NativeActivity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.GeomagneticField
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.location.Location
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.Build
 import android.location.LocationListener
 import android.location.LocationManager
 import android.location.LocationRequest
@@ -14,6 +22,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
 import android.view.WindowManager
+import android.view.Surface
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -34,13 +43,25 @@ class MainActivity : NativeActivity() {
         @JvmStatic
         external fun nativeSetInsets(top: Float, bottom: Float, keyboard: Float)
 
-        /** A new fix; `accuracy` < 0 and a NaN `bearing` mean unknown (see `src/location.rs`). */
+        /** A new fix; `accuracy` < 0 and a NaN `bearing` or `speed` (m/s) mean unknown (see `src/location.rs`). */
         @JvmStatic
-        external fun nativeSetLocation(lat: Double, lon: Double, accuracy: Float, bearing: Float)
+        external fun nativeSetLocation(lat: Double, lon: Double, accuracy: Float, bearing: Float, speed: Float)
 
         /** Location permission refused, or location turned off in the system settings. */
         @JvmStatic
         external fun nativeLocationUnavailable()
+
+        /**
+         * Where the top of the screen points, degrees clockwise from true north, and how far the
+         * compass behind it is to be trusted (`SensorManager.SENSOR_STATUS_*`, see `src/location.rs`).
+         */
+        @JvmStatic
+        external fun nativeSetHeading(degrees: Float, accuracy: Int)
+
+        private const val NOTIFICATIONS_REQUEST_CODE = 1002
+
+        /** At most one heading this often: plenty for a smoothly turning map. */
+        private const val HEADING_INTERVAL_NS = 50_000_000L
 
         private const val LOCATION_REQUEST_CODE = 1001
         private const val UPDATE_INTERVAL_MS = 1000L
@@ -56,6 +77,125 @@ class MainActivity : NativeActivity() {
     private val locationManager by lazy { getSystemService(LocationManager::class.java) }
 
     private val locationListener = LocationListener { location -> onFix(location) }
+
+    /** Guidance under way (`mobile::set_guidance`): location keeps coming in the background. */
+    private var guiding = false
+    private var notificationsAsked = false
+    private val toneGenerator by lazy {
+        try {
+            ToneGenerator(AudioManager.STREAM_NOTIFICATION, 60)
+        } catch (e: RuntimeException) {
+            null
+        }
+    }
+
+    /** Called from Rust (`mobile::chime`) on any thread: a short, soft tone. */
+    @Suppress("unused")
+    fun chime() {
+        toneGenerator?.startTone(ToneGenerator.TONE_PROP_ACK, 150)
+    }
+
+    /**
+     * Called from Rust (`mobile::set_guidance`) on any thread: guidance starts (or its next
+     * instruction, `text`, changes) — run as a foreground service so location keeps coming with
+     * the app in the background — or ends.
+     */
+    @Suppress("unused")
+    fun setGuidance(active: Boolean, text: String) {
+        runOnUiThread {
+            guiding = active
+            val intent = Intent(this, NavigationService::class.java)
+            if (!active) {
+                stopService(intent)
+                return@runOnUiThread
+            }
+            // The notification needs the permission (Android 13+); guidance runs without it.
+            if (Build.VERSION.SDK_INT >= 33 && !notificationsAsked &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationsAsked = true
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATIONS_REQUEST_CODE)
+            }
+            try {
+                startForegroundService(intent.putExtra(NavigationService.EXTRA_TEXT, text))
+            } catch (e: RuntimeException) {
+                // Not allowed from the background (Android 12+): guidance goes on in the foreground.
+                android.util.Log.w("rusty_map", "navigation service: $e")
+            }
+        }
+    }
+
+    /** Set while navigating (`location::set_heading_tracking`); the sensor runs only while this and the activity is resumed. */
+    private var headingWanted = false
+    private var headingListening = false
+    private var lastHeadingNs = 0L
+    private val sensorManager by lazy { getSystemService(SensorManager::class.java) }
+    private val rotationMatrix = FloatArray(9)
+
+    // The fused rotation vector (gyroscope, accelerometer and magnetometer): smooth and quick,
+    // unlike GPS's course, which comes once a second and only when moving.
+    private val headingListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (event.timestamp - lastHeadingNs < HEADING_INTERVAL_NS) return
+            lastHeadingNs = event.timestamp
+            SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
+            val heading = screenHeading(rotationMatrix) ?: return
+            // The rotation vector's own accuracy follows the magnetometer's calibration.
+            nativeSetHeading(heading, event.accuracy)
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {}
+    }
+
+    /**
+     * Degrees from true north the phone faces, from its rotation matrix (device → east, north,
+     * up): the screen's top edge while it lies flat, the back camera's way once it stands up (in a
+     * car or bike mount), blended in between, where both point the same way. `null` when neither
+     * points anywhere level.
+     */
+    private fun screenHeading(r: FloatArray): Float? {
+        // The device axis towards the top of the screen as displayed.
+        val (upX, upY) = when (display?.rotation) {
+            Surface.ROTATION_90 -> -1f to 0f
+            Surface.ROTATION_180 -> 0f to -1f
+            Surface.ROTATION_270 -> 1f to 0f
+            else -> 0f to 1f
+        }
+        // Level parts (east, north) of the screen-top axis plus the back's (-z).
+        val east = r[0] * upX + r[1] * upY - r[2]
+        val north = r[3] * upX + r[4] * upY - r[5]
+        if (east * east + north * north < 0.01f) return null
+        var degrees = Math.toDegrees(kotlin.math.atan2(east, north).toDouble()).toFloat()
+        // Magnetic north to true north, once there's a fix to look the declination up at.
+        lastFix?.let {
+            degrees += GeomagneticField(
+                it.latitude.toFloat(), it.longitude.toFloat(), it.altitude.toFloat(), System.currentTimeMillis()
+            ).declination
+        }
+        return (degrees % 360f + 360f) % 360f
+    }
+
+    /** Called from Rust (`location::set_heading_tracking`) on any thread. */
+    @Suppress("unused")
+    fun setHeadingTracking(enabled: Boolean) {
+        runOnUiThread {
+            headingWanted = enabled
+            if (enabled) startHeading() else stopHeading()
+        }
+    }
+
+    private fun startHeading() {
+        if (headingListening) return
+        val sensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) ?: return
+        sensorManager.registerListener(headingListener, sensor, SensorManager.SENSOR_DELAY_GAME)
+        headingListening = true
+    }
+
+    private fun stopHeading() {
+        if (!headingListening) return
+        sensorManager.unregisterListener(headingListener)
+        headingListening = false
+    }
 
     private fun findNativeSurfaceView(view: View): View? {
         if (view is SurfaceView) return view
@@ -102,11 +242,15 @@ class MainActivity : NativeActivity() {
     override fun onResume() {
         super.onResume()
         if (locationWanted) startLocation()
+        if (headingWanted) startHeading()
     }
 
     override fun onPause() {
         super.onPause()
-        stopLocation()
+        // Guiding, location goes on in the background (`NavigationService` keeps it coming); the
+        // heading only turns the map on screen.
+        if (!guiding) stopLocation()
+        stopHeading()
     }
 
     /** Called from Rust (`mobile::keep_screen_on`) on any thread, e.g. while guiding a walk. */
@@ -242,7 +386,8 @@ class MainActivity : NativeActivity() {
             location.latitude,
             location.longitude,
             if (location.hasAccuracy()) location.accuracy else -1f,
-            bearing
+            bearing,
+            if (location.hasSpeed()) location.speed else Float.NaN
         )
     }
 

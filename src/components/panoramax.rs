@@ -3,6 +3,7 @@
 //! included): the pictures taken near the place and facing it, or the very picture an OSM
 //! `panoramax` tag names. Shown in the place drawer; a tap shows the photo full window.
 
+use crate::components::theme;
 use bytes::Bytes;
 use freya::prelude::*;
 use serde::Deserialize;
@@ -34,9 +35,6 @@ const MAX_DISTANCE_M: u32 = 40;
 /// How many photos the strip shows.
 const PHOTO_COUNT: usize = 4;
 
-const TEXT_MUTED: Color = Color::from_rgb(95, 99, 104);
-const TEXT_FAINT: Color = Color::from_rgb(140, 144, 150);
-const SURFACE_ALT: Color = Color::from_rgb(244, 246, 248);
 
 /// One street-level photo, its thumbnail loaded.
 #[derive(Clone, PartialEq)]
@@ -214,6 +212,7 @@ pub struct StreetPhotos {
 
 impl Component for StreetPhotos {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let photos = use_state::<Vec<Photo>>(Vec::new);
         // The photo shown large, by index.
         let viewing = use_state::<Option<usize>>(|| None);
@@ -259,7 +258,7 @@ impl Component for StreetPhotos {
                 label()
                     .text("Street-level photos · Panoramax")
                     .font_size(text_size(12.0))
-                    .color(TEXT_MUTED),
+                    .color(theme::text_muted()),
             )
             // Two per row, not a sideways-scrolling strip: nested in the bottom sheet's own
             // scroll, a horizontal `ScrollView` drew its photos off-place (blank on a phone).
@@ -300,7 +299,7 @@ impl Component for StreetPhotos {
                         format!("© {credit} · CC BY-SA 4.0")
                     })
                     .font_size(text_size(11.0))
-                    .color(TEXT_FAINT)
+                    .color(theme::text_faint())
                     .max_lines(1)
                     .text_overflow(TextOverflow::Ellipsis),
             )
@@ -347,7 +346,7 @@ fn photo_card(photo: &Photo, index: usize, mut viewing: State<Option<usize>>) ->
                 .height(Size::px(110.0))
                 .corner_radius(8.0f32)
                 .overflow(Overflow::Clip)
-                .background(SURFACE_ALT)
+                .background(theme::surface_alt())
                 .child(
                     ImageViewer::new((format!("panoramax-{}", photo.id), photo.thumb.clone()))
                         .width(Size::fill())
@@ -360,7 +359,7 @@ fn photo_card(photo: &Photo, index: usize, mut viewing: State<Option<usize>>) ->
             label()
                 .text(date)
                 .font_size(text_size(11.0))
-                .color(TEXT_FAINT)
+                .color(theme::text_faint())
                 .into_element()
         }))
         .into_element()
@@ -408,6 +407,7 @@ struct PhotoViewer {
 
 impl Component for PhotoViewer {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let screen = use_screen();
         let mut viewing = self.viewing;
         // Larger pictures fetched so far, by photo id.
@@ -521,7 +521,7 @@ impl Component for PhotoViewer {
             )
             .maybe_child((count > 1).then(|| arrow(lucide::chevron_right(), 1)));
 
-        let faded = Color::from_argb(200, 255, 255, 255);
+        let faded = theme::chip();
         let bottom_bar = rect()
             .vertical()
             .width(Size::fill())

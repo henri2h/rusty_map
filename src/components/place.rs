@@ -289,6 +289,51 @@ impl PlaceController {
         }));
     }
 
+    /// Shows a fuel station of the map layer: its prices, with when each last changed.
+    pub fn select_fuel_station(&mut self, station: &crate::components::fuel::FuelStation) {
+        let mut details: Vec<(String, String)> = station
+            .prices
+            .iter()
+            .map(|(fuel, price, updated)| {
+                let when = updated
+                    .as_ref()
+                    .map(|date| format!(" · {date}"))
+                    .unwrap_or_default();
+                (fuel.label().to_string(), format!("{price:.3} €/L{when}"))
+            })
+            .collect();
+        if station.automat {
+            details.push(("Opening hours".to_string(), "24/7 (automated pump)".to_string()));
+        }
+        details.push((
+            "Address".to_string(),
+            [station.address.as_str(), station.town.as_str()]
+                .iter()
+                .filter(|part| !part.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+        details.push((
+            "Source".to_string(),
+            "prix-carburants.gouv.fr".to_string(),
+        ));
+        self.selected_place.set(Some(SelectedPlace {
+            id: next_place_id(),
+            title: station.title(),
+            subtitle: "Fuel station".to_string(),
+            details,
+            raw_tags: Vec::new(),
+            links: Vec::new(),
+            marker_world: Some(lonlat_to_world(station.lon, station.lat)),
+            loading: false,
+            image: None,
+            transit_stop: None,
+            coords: Some((station.lat, station.lon)),
+            charger: None,
+        }));
+    }
+
     pub fn clear(&mut self) {
         if self.selected_place.peek().is_some() {
             self.selected_place.set(None);

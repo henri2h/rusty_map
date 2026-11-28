@@ -12,6 +12,7 @@ pub mod util;
 
 pub use map_controller::{Insets, MapController};
 pub use map_input::{MapHover, MapTap, TappedFeature, TappedLine};
+pub use util::viewport::MapRotation;
 pub use overlay::{
     IconGlyph, MapItem, MapLayer, MapMarker, MarkerGlyph, MarkerSet, OverlayPath, OverlayStop,
     RouteOverlay, UserLocation,
@@ -35,7 +36,7 @@ use map_input::{
     build_on_pointer_down, build_on_touch, build_on_wheel,
 };
 use map_paint::{canvas_of, paint_map};
-use map_style_loader::load_style;
+use map_style_loader::{NIGHT_STYLE_URL, load_style, load_style_at};
 
 pub struct MapComponent {
     layout: LayoutData,
@@ -148,6 +149,8 @@ impl Component for MapComponent {
         // map controller's state
         let center = self.controller.center;
         let zoom = self.controller.zoom;
+        let rotation = self.controller.rotation;
+        let pois = self.controller.pois;
         let mut viewport_size = self.controller.viewport_size;
         let marker_world_state = self.controller.marker_world;
         let route_overlay_state = self.controller.route_overlay;
@@ -185,16 +188,32 @@ impl Component for MapComponent {
         // from this by `active_style`.
         let base_style: Rc<RefCell<Arc<StyleSpec>>> =
             use_hook(|| Rc::new(RefCell::new(style.borrow().clone())));
+        // Night mode's dark style, once loaded (on first use).
+        let night_style: Rc<RefCell<Option<Arc<StyleSpec>>>> =
+            use_hook(|| Rc::new(RefCell::new(None)));
         let transit = self.controller.transit;
+        let night = self.controller.night;
 
         let restyle = {
             let style = style.clone();
             let base_style = base_style.clone();
+            let night_style = night_style.clone();
             let tile_cache = tile_cache.clone();
             let zoom_dep_cache = zoom_dep_cache.clone();
             let platform = platform.clone();
             move |transit_on: bool| {
-                let active = active_style(&base_style.borrow(), transit_on);
+                // The dark style at night, once there; the day one meanwhile.
+                let base = match (*night.peek(), night_style.borrow().clone()) {
+                    (true, Some(dark)) => {
+                        util::labels::set_dark(true);
+                        dark
+                    }
+                    _ => {
+                        util::labels::set_dark(false);
+                        base_style.borrow().clone()
+                    }
+                };
+                let active = active_style(&base, transit_on);
                 log::debug!(
                     "[style] restyle transit={transit_on} base={} layers={}",
                     active.tile_url_template,
@@ -219,14 +238,29 @@ impl Component for MapComponent {
             }
         };
 
-        // Re-style when the transit overlay is toggled. Skips its first run: the style is still
-        // the default then, and the real one is applied once `load_style` finishes below.
+        // Re-style when the transit overlay or night mode is toggled. Skips its first run: the
+        // style is still the default then, and the real one is applied once `load_style`
+        // finishes below. Night mode's style is loaded the first time it's on, then applied.
         use_side_effect({
             let restyle = restyle.clone();
+            let night_style = night_style.clone();
             let mut first_run = true;
             move || {
                 let transit_on = *transit.read();
+                let night_on = *night.read();
                 if std::mem::take(&mut first_run) {
+                    return;
+                }
+                if night_on && night_style.borrow().is_none() {
+                    let restyle = restyle.clone();
+                    let night_style = night_style.clone();
+                    spawn(async move {
+                        let dark = Arc::new(load_style_at(NIGHT_STYLE_URL).await);
+                        *night_style.borrow_mut() = Some(dark);
+                        if *night.peek() {
+                            restyle(*transit.peek());
+                        }
+                    });
                     return;
                 }
                 restyle(transit_on);
@@ -243,6 +277,8 @@ impl Component for MapComponent {
             let platform = platform.clone();
             move || {
                 let (center, zoom) = (*center.read(), *zoom.read());
+                // Turning uncovers corners: they're fetched too.
+                zoom_dep_cache.rotation.set(*rotation.read());
                 let size = viewport_size.peek().size;
                 if size.width <= 0.0 || size.height <= 0.0 {
                     return;
@@ -295,12 +331,18 @@ impl Component for MapComponent {
         // fetch style
         use_hook(|| {
             let base_style = base_style.clone();
+            let night_style = night_style.clone();
             let platform = platform.clone();
             let sheet_slot = sprite_sheet.clone();
             let mut sheet_state = self.controller.sprites;
             spawn(async move {
                 let loaded = Arc::new(load_style().await);
                 *base_style.borrow_mut() = loaded.clone();
+                // Night from the start (asked for before any style was in): its style too.
+                if *night.peek() && night_style.borrow().is_none() {
+                    let dark = Arc::new(load_style_at(NIGHT_STYLE_URL).await);
+                    *night_style.borrow_mut() = Some(dark);
+                }
                 restyle(*transit.peek());
 
                 // Sprite sheet URL comes from the style too — fetch it now that we know it,
@@ -325,6 +367,7 @@ impl Component for MapComponent {
         let input_state = MapInputState {
             center,
             zoom,
+            rotation,
             initial_center,
             initial_touch,
             viewport_size,
@@ -379,6 +422,7 @@ impl Component for MapComponent {
                         let user_location = *user_location_state.peek();
                         let layers = layers_state.peek().clone();
                         let style_now = style.borrow().clone();
+                        let turn = *rotation.peek();
 
                         paint_map(
                             context,
@@ -387,6 +431,8 @@ impl Component for MapComponent {
                             &style.borrow().clone(),
                             *center.peek(),
                             *zoom.peek(),
+                            turn,
+                            *pois.peek(),
                             &placed_labels,
                             &label_animator,
                             sprite_sheet.borrow().clone(),
@@ -400,7 +446,8 @@ impl Component for MapComponent {
                                 *center.peek(),
                                 *zoom.peek(),
                                 style_now.max_real_zoom,
-                            );
+                            )
+                            .rotated(turn);
                             overlay::draw_layers(
                                 canvas_of(context),
                                 &layers,
@@ -415,7 +462,8 @@ impl Component for MapComponent {
                                 *center.peek(),
                                 *zoom.peek(),
                                 style_now.max_real_zoom,
-                            );
+                            )
+                            .rotated(turn);
                             overlay::draw_markers(
                                 canvas_of(context),
                                 &markers,
@@ -430,7 +478,8 @@ impl Component for MapComponent {
                                 *center.peek(),
                                 *zoom.peek(),
                                 style_now.max_real_zoom,
-                            );
+                            )
+                            .rotated(turn);
                             overlay::draw_user_location(canvas_of(context), &location, &viewport);
                         }
                     }))

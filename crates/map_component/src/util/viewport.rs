@@ -96,6 +96,15 @@ pub fn center_to_lonlat(center: CursorPoint) -> (f64, f64) {
     )
 }
 
+/// The map turned on screen: `bearing` (degrees clockwise from north) points up, the map
+/// turning about `pivot` (map-element pixels) — which stays where it would be unturned. Heading-up
+/// navigation turns about the followed position, so following and turning don't fight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapRotation {
+    pub bearing: f32,
+    pub pivot: (f32, f32),
+}
+
 /// Everything needed to convert between screen pixels and real tile coordinates for one frame or
 /// event, derived fresh from `center` (a *zoom-independent* pan position — an offset from the
 /// origin tile, in `ORIGIN_ZOOM` tile units) and the current continuous `zoom`.
@@ -123,6 +132,11 @@ pub struct Viewport {
     /// Real, possibly-fractional tile-space coordinate of `center`.
     center_real_x: f64,
     center_real_y: f64,
+    /// Set by [`Self::rotated`]: the pivot, and the cosine and sine of the screen's turn
+    /// (`-bearing`). Tiles are laid out unturned ("map space", see [`Self::screen_pos`]) and
+    /// drawn under a turned canvas ([`Self::canvas_rotation`]); every screen-facing conversion
+    /// turns.
+    rotation: Option<((f32, f32), f32, f32, f32)>,
 }
 
 impl Viewport {
@@ -138,18 +152,81 @@ impl Viewport {
             origin_scale,
             center_real_x: (ORIGIN_TILE_X + center.x) * origin_scale,
             center_real_y: (ORIGIN_TILE_Y + center.y) * origin_scale,
+            rotation: None,
         }
     }
 
+    /// This viewport turned by `rotation` (unchanged for `None`, or a bearing of 0).
+    pub fn rotated(mut self, rotation: Option<MapRotation>) -> Self {
+        self.rotation = rotation
+            .filter(|rotation| rotation.bearing.rem_euclid(360.0) != 0.0)
+            .map(|rotation| {
+                let (sin, cos) = (-rotation.bearing).to_radians().sin_cos();
+                (rotation.pivot, rotation.bearing, cos, sin)
+            });
+        self
+    }
+
+    /// The canvas turn tiles are drawn under: pivot and degrees (clockwise on screen).
+    pub fn canvas_rotation(&self) -> Option<((f32, f32), f32)> {
+        self.rotation
+            .map(|(pivot, bearing, _, _)| (pivot, -bearing))
+    }
+
+    /// How much the screen is turned from north-up, in radians clockwise: for turning things
+    /// drawn upright in map space (a line label's angle) onto the screen.
+    pub fn screen_angle(&self) -> f32 {
+        self.rotation
+            .map_or(0.0, |(_, bearing, _, _)| (-bearing).to_radians())
+    }
+
+    /// A map-space point (as [`Self::screen_pos`] lays tiles out) where it shows on screen.
+    pub fn to_screen_space(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        match self.rotation {
+            None => (x, y),
+            Some(((px, py), _, cos, sin)) => {
+                let (dx, dy) = (x - px, y - py);
+                (px + dx * cos - dy * sin, py + dx * sin + dy * cos)
+            }
+        }
+    }
+
+    /// Inverse of [`Self::to_screen_space`]: the map-space point under screen point `(x, y)`.
+    pub fn to_map_space(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        match self.rotation {
+            None => (x, y),
+            Some(((px, py), _, cos, sin)) => {
+                let (dx, dy) = (x - px, y - py);
+                (px + dx * cos + dy * sin, py - dx * sin + dy * cos)
+            }
+        }
+    }
+
+    /// The map-space box the screen of `viewport_size` shows: the screen itself unturned, else
+    /// the box around the turned screen's corners. `(min_x, min_y, max_x, max_y)`.
+    pub fn map_area(&self, viewport_size: Size2D) -> (f32, f32, f32, f32) {
+        let (w, h) = (viewport_size.width, viewport_size.height);
+        if self.rotation.is_none() {
+            return (0.0, 0.0, w, h);
+        }
+        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|c| self.to_map_space(c));
+        corners.iter().fold(
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+            |(min_x, min_y, max_x, max_y), &(x, y)| {
+                (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+            },
+        )
+    }
+
     pub fn tile_range(&self, viewport_size: Size2D) -> (i64, i64, i64, i64) {
-        let tiles_wide = viewport_size.width as f64 / self.tile_px as f64;
-        let tiles_high = viewport_size.height as f64 / self.tile_px as f64;
+        let (min_x, min_y, max_x, max_y) = self.map_area(viewport_size);
+        let tile_px = self.tile_px as f64;
 
         (
-            self.center_real_x.floor() as i64,
-            (self.center_real_x + tiles_wide).ceil() as i64,
-            self.center_real_y.floor() as i64,
-            (self.center_real_y + tiles_high).ceil() as i64,
+            (self.center_real_x + min_x as f64 / tile_px).floor() as i64,
+            (self.center_real_x + max_x as f64 / tile_px).ceil() as i64,
+            (self.center_real_y + min_y as f64 / tile_px).floor() as i64,
+            (self.center_real_y + max_y as f64 / tile_px).ceil() as i64,
         )
     }
 
@@ -178,6 +255,8 @@ impl Viewport {
         left - 0.25 + (world_x - left + 0.25).rem_euclid(1.0)
     }
 
+    /// Where tile `(tile_x, tile_y)`'s top-left corner lies in map space: on screen when the map
+    /// isn't turned, else under [`Self::canvas_rotation`].
     pub fn screen_pos(&self, tile_x: i64, tile_y: i64) -> (f32, f32) {
         (
             (tile_x as f64 - self.center_real_x) as f32 * self.tile_px,
@@ -188,6 +267,11 @@ impl Viewport {
     /// Screen pixels → zoom-independent world coordinates (tile units at z0). Stable across any
     /// zoom/pan change — used to anchor fading-out label ghosts to the map, not the screen.
     pub fn screen_to_world(&self, screen_x: f32, screen_y: f32) -> (f64, f64) {
+        self.map_to_world(self.to_map_space((screen_x, screen_y)))
+    }
+
+    /// [`Self::screen_to_world`] from a map-space point (see [`Self::screen_pos`]).
+    pub fn map_to_world(&self, (screen_x, screen_y): (f32, f32)) -> (f64, f64) {
         let scale = 2f64.powi(self.zoom_z as i32);
         (
             (self.center_real_x + screen_x as f64 / self.tile_px as f64) / scale,
@@ -223,16 +307,48 @@ impl Viewport {
     /// torn apart where points land on different copies.
     fn world_to_screen_exact(&self, world_x: f64, world_y: f64) -> (f32, f32) {
         let scale = 2f64.powi(self.zoom_z as i32);
-        (
+        self.to_screen_space((
             ((world_x * scale - self.center_real_x) * self.tile_px as f64) as f32,
             ((world_y * scale - self.center_real_y) * self.tile_px as f64) as f32,
-        )
+        ))
     }
 
-    /// Converts a screen-pixel delta into a `center` delta (still in `ORIGIN_ZOOM` tile units).
+    /// Converts a screen-pixel delta into a `center` delta (still in `ORIGIN_ZOOM` tile units):
+    /// a drag on the turned map moves it along the drag on screen.
     pub fn pixels_to_center_delta(&self, dx: f64, dy: f64) -> CursorPoint {
+        let (dx, dy) = match self.rotation {
+            None => (dx, dy),
+            Some((_, _, cos, sin)) => {
+                let (cos, sin) = (cos as f64, sin as f64);
+                (dx * cos + dy * sin, -dx * sin + dy * cos)
+            }
+        };
         let scale = self.tile_px as f64 * self.origin_scale;
         CursorPoint::new(dx / scale, dy / scale)
+    }
+
+    /// [`Self::zoom_around`] on a map turned by `rotation`: the point under `mouse` on screen
+    /// stays under it.
+    pub fn zoom_around_rotated(
+        center: CursorPoint,
+        old_zoom: f32,
+        new_zoom: f32,
+        mouse: CursorPoint,
+        max_real_zoom: u32,
+        rotation: Option<MapRotation>,
+    ) -> CursorPoint {
+        // The turn is about a fixed screen point whatever the zoom: zooming about the mouse's
+        // map-space point keeps it where the turn puts it — under the mouse.
+        let (x, y) = Viewport::new(center, old_zoom, max_real_zoom)
+            .rotated(rotation)
+            .to_map_space((mouse.x as f32, mouse.y as f32));
+        Self::zoom_around(
+            center,
+            old_zoom,
+            new_zoom,
+            CursorPoint::new(x as f64, y as f64),
+            max_real_zoom,
+        )
     }
 
     /// The new `center` that keeps the map point currently under `mouse` (element-local pixels)

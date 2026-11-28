@@ -1,5 +1,6 @@
 //! Drawer section listing a stop's next departures (see [`super::api`]), refreshed while open.
 
+use crate::components::theme;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::mobile::{tap_padding, text_size};
@@ -13,7 +14,7 @@ use super::{
     api::{self, Departure, StopDepartures},
     controller::TransitController,
     ui::{
-        DIVIDER, LATE, LINK, LIVE, TEXT, TEXT_FAINT, TEXT_MUTED, clock_time, icon, line_badge,
+        LATE, LINK, LIVE, clock_time, icon, line_badge,
         status_line,
     },
     when::{When, WhenPicker},
@@ -51,6 +52,7 @@ pub struct Departures {
 
 impl Component for Departures {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let when = use_state(When::default);
         DepartureBoard {
             place_id: self.place_id,
@@ -84,6 +86,7 @@ struct DepartureBoard {
 
 impl Component for DepartureBoard {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let state = use_state(|| Load::Loading);
         let transit = use_consume::<TransitController>();
         let platform = use_hook(|| Platform::get().current_window());
@@ -148,15 +151,15 @@ impl Component for DepartureBoard {
                 "Loading departures…",
             )],
             Load::NoStop => vec![status_line(
-                icon(lucide::circle_alert(), TEXT_FAINT, 16.0).into_element(),
+                icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
                 "No timetable found for this stop",
             )],
             Load::Failed => vec![status_line(
-                icon(lucide::circle_alert(), TEXT_FAINT, 16.0).into_element(),
+                icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
                 "Couldn't load departures",
             )],
             Load::Ready(found) if shown(found, &self.line).next().is_none() => vec![status_line(
-                icon(lucide::clock(), TEXT_FAINT, 16.0).into_element(),
+                icon(lucide::clock(), theme::text_faint(), 16.0).into_element(),
                 "No upcoming departures",
             )],
             Load::Ready(found) => shown(found, &self.line)
@@ -201,7 +204,7 @@ impl Component for DepartureBoard {
             .corner_radius(10.0f32)
             .border(
                 Border::new()
-                    .fill(DIVIDER)
+                    .fill(theme::divider())
                     .width(1.0)
                     .alignment(BorderAlignment::Inner),
             )
@@ -214,7 +217,7 @@ impl Component for DepartureBoard {
                     .cross_align(Alignment::Center)
                     .spacing(8.0)
                     .margin((0.0f32, 0.0f32, 6.0f32, 0.0f32))
-                    .child(icon(lucide::clock(), TEXT_MUTED, 16.0))
+                    .child(icon(lucide::clock(), theme::text_muted(), 16.0))
                     .child(
                         label()
                             .text(if self.when == When::Now {
@@ -225,7 +228,7 @@ impl Component for DepartureBoard {
                             .width(Size::flex(1.0))
                             .font_size(text_size(13.0))
                             .font_weight(FontWeight::BOLD)
-                            .color(TEXT),
+                            .color(theme::text()),
                     ),
             )
             .child(
@@ -245,7 +248,7 @@ impl Component for DepartureBoard {
                     .width(Size::fill())
                     .margin((0.0f32, 0.0f32, 4.0f32, 0.0f32))
                     .font_size(text_size(11.0))
-                    .color(TEXT_FAINT)
+                    .color(theme::text_faint())
                     .into_element()
             }))
             // Transitous' own name for the stop, when it differs from the map's — confirms which
@@ -256,7 +259,7 @@ impl Component for DepartureBoard {
                     .width(Size::fill())
                     .margin((0.0f32, 0.0f32, 4.0f32, 24.0f32))
                     .font_size(text_size(11.0))
-                    .color(TEXT_FAINT)
+                    .color(theme::text_faint())
                     .max_lines(1)
                     .text_overflow(TextOverflow::Ellipsis)
                     .into_element()
@@ -317,11 +320,11 @@ fn departure_row(departure: &Departure, now: i64) -> impl IntoElement {
         ("Now".to_string(), LIVE)
     } else if minutes < 0 {
         // A board for a past time.
-        (clock_time(departure.time), TEXT_MUTED)
+        (clock_time(departure.time), theme::text_muted())
     } else if minutes < RELATIVE_LIMIT_MIN {
-        (format!("{minutes} min"), TEXT)
+        (format!("{minutes} min"), theme::text())
     } else {
-        (clock_time(departure.time), TEXT)
+        (clock_time(departure.time), theme::text())
     };
     let detail = match departure.delay_min {
         _ if departure.cancelled => None,
@@ -349,9 +352,9 @@ fn departure_row(departure: &Departure, now: i64) -> impl IntoElement {
                 .width(Size::flex(1.0))
                 .font_size(text_size(13.0))
                 .color(if departure.cancelled {
-                    TEXT_FAINT
+                    theme::text_faint()
                 } else {
-                    TEXT
+                    theme::text()
                 })
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis),
@@ -404,6 +407,7 @@ const NEXT_TIMES: usize = 4;
 
 impl Component for NextTimes {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let state = use_state(|| Load::Loading);
         let transit = use_consume::<TransitController>();
         let platform = use_hook(|| Platform::get().current_window());
@@ -453,7 +457,7 @@ impl Component for NextTimes {
             label()
                 .text(text.to_string())
                 .font_size(text_size(12.0))
-                .color(TEXT_FAINT)
+                .color(theme::text_faint())
                 .into_element()
         };
 
@@ -487,7 +491,7 @@ impl Component for NextTimes {
                             rect()
                                 .padding((tap_padding(4.0), 10.0))
                                 .corner_radius(8.0f32)
-                                .background(Color::from_rgb(244, 246, 248))
+                                .background(theme::surface_alt())
                                 .cursor(CursorIcon::Pointer)
                                 .on_press(move |_: Event<PressEventData>| {
                                     transit.show_trip(trip.clone(), stop.clone(), Some(position))
@@ -517,11 +521,11 @@ fn time_chip(departure: &Departure, now: i64) -> impl IntoElement {
         ("Now".to_string(), LIVE)
     } else if minutes < 0 {
         // A board for a past time.
-        (clock_time(departure.time), TEXT_MUTED)
+        (clock_time(departure.time), theme::text_muted())
     } else if minutes < RELATIVE_LIMIT_MIN {
-        (format!("{minutes} min"), TEXT)
+        (format!("{minutes} min"), theme::text())
     } else {
-        (clock_time(departure.time), TEXT)
+        (clock_time(departure.time), theme::text())
     };
     let late = departure
         .delay_min

@@ -3,16 +3,14 @@
 //! each, the shown one highlighted. A bottom sheet in the compact (phone) layout, a card under
 //! the control otherwise.
 
+use crate::components::theme;
 use bytes::Bytes;
 use freya::{icons::lucide, prelude::*};
 use torin::position::Position;
 
 use crate::mobile::{Haptic, Screen, haptic, is_back, use_screen};
 
-const TEXT: Color = Color::from_rgb(32, 33, 36);
-const TEXT_MUTED: Color = Color::from_rgb(95, 99, 104);
 const ACCENT: Color = Color::from_rgb(26, 115, 232);
-const DIVIDER: Color = Color::from_rgb(232, 234, 237);
 
 /// One layer the map can show over the normal map.
 #[derive(Clone, PartialEq)]
@@ -45,6 +43,7 @@ pub struct LayersModal {
 
 impl Component for LayersModal {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         // Hooks before the early return: their count must not change between renders.
         let screen = use_screen();
         let pull = use_sheet_pull();
@@ -65,6 +64,7 @@ impl Component for LayersModal {
 
 impl Component for LayersButton {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let screen = use_screen();
         let top = self.top + screen.controls_top();
         let mut open = self.open;
@@ -72,7 +72,7 @@ impl Component for LayersButton {
         let foreground = if any_on {
             ACCENT
         } else {
-            Color::from_rgb(60, 60, 60)
+            theme::text_muted()
         };
 
         rect()
@@ -80,7 +80,7 @@ impl Component for LayersButton {
             .layer(Layer::Overlay)
             .padding((6.0f32, 12.0f32))
             .corner_radius(16.0f32)
-            .background(Color::from_argb(235, 255, 255, 255))
+            .background(theme::chip())
             .shadow((
                 0.0f32,
                 1.0f32,
@@ -154,7 +154,7 @@ fn layers_modal(
         .text("Map layers")
         .font_size(16.0)
         .font_weight(FontWeight::BOLD)
-        .color(TEXT)
+        .color(theme::text())
         .margin((0.0f32, 0.0f32, 12.0f32, 0.0f32));
 
     // Compact: a bottom sheet, pulled down anywhere to close (so do its grab bar, a press
@@ -170,9 +170,9 @@ fn layers_modal(
             .layer(Layer::OverlayLevel(4))
             .bottom_inset(screen.insets.bottom)
             .padding((0.0, 20.0, 20.0, 20.0))
-            .background(Color::WHITE)
-            .color(TEXT)
-            .handle_color(DIVIDER)
+            .background(theme::surface())
+            .color(theme::text())
+            .handle_color(theme::divider())
             .backdrop(Color::from_argb(70, 0, 0, 0))
             .shadow(Color::from_argb(70, 0, 0, 0))
             .maybe(shown, |sheet| sheet.child(header).child(tiles))
@@ -197,7 +197,7 @@ fn layers_modal(
                 .position(Position::new_absolute().top(top + 40.).right(12.))
                 .padding(16.0f32)
                 .corner_radius(12.0f32)
-                .background(Color::WHITE)
+                .background(theme::surface())
                 .shadow((
                     0.0f32,
                     2.0f32,
@@ -225,7 +225,7 @@ fn layer_tile(
     let (background, foreground) = if selected {
         (color, Color::WHITE)
     } else {
-        (Color::from_rgb(244, 246, 248), Color::from_rgb(60, 60, 60))
+        (theme::surface_alt(), theme::text_muted())
     };
 
     rect()
@@ -248,7 +248,7 @@ fn layer_tile(
                 .background(background)
                 .border(
                     Border::new()
-                        .fill(if selected { color } else { DIVIDER })
+                        .fill(if selected { color } else { theme::divider() })
                         .width(2.0)
                         .alignment(BorderAlignment::Inner),
                 )
@@ -267,7 +267,7 @@ fn layer_tile(
                 .width(Size::fill())
                 .font_size(12.0)
                 .text_align(TextAlign::Center)
-                .color(if selected { TEXT } else { TEXT_MUTED }),
+                .color(if selected { theme::text() } else { theme::text_muted() }),
         )
         .into_element()
 }

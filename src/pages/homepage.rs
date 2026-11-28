@@ -1,3 +1,4 @@
+use crate::components::theme;
 use std::time::{Duration, Instant};
 
 use freya::{icons::lucide, prelude::*};
@@ -15,12 +16,16 @@ use crate::{
 
 use crate::components::{
     charging::{ChargerLayer, Chargers},
+    fuel::{FUEL_LAYER, FuelLayer, FuelStations},
     favorites::Favorites,
     layers::{LayersButton, LayersModal, MapLayer},
     map_view::use_remembered_view,
     navigation::{
         NavigationController,
-        ui::{NavigationBanner, NavigationBar, RecenterChip},
+        ui::{
+            AlongPanel, NavigationBanner, NavigationBar, ParkingChip, RecenterChip, RoadPill,
+            SpeedPanel,
+        },
     },
     place::PlaceController,
     search::{SearchController, SearchPanel, pick_result},
@@ -32,6 +37,7 @@ pub struct HomePage {}
 
 impl Component for HomePage {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let controller = MapController::new();
         let places = PlaceController::new();
         let search = SearchController::new();
@@ -49,8 +55,11 @@ impl Component for HomePage {
         let navigating = *navigating.read();
         let favorites = Favorites::new();
         use_provide_context(move || favorites);
+        crate::components::theme::use_map_theme(&controller);
         let chargers = Chargers::new();
         let chargers_on = *chargers.enabled.read();
+        let fuel_stations = FuelStations::new();
+        let fuel_on = *fuel_stations.enabled.read();
         use_remembered_view(&controller);
         use_provide_screen(controller.viewport_size);
         let layers_open = use_state(|| false);
@@ -67,6 +76,12 @@ impl Component for HomePage {
                 icon: lucide::zap(),
                 color: Color::from_rgb(24, 128, 56),
                 enabled: chargers.enabled,
+            },
+            MapLayer {
+                name: "Fuel stations",
+                icon: lucide::fuel(),
+                color: Color::from_rgb(230, 124, 0),
+                enabled: fuel_stations.enabled,
             },
         ];
         // Drawer sections (a departure row, a place's Directions button) reach it from deep in
@@ -123,6 +138,35 @@ impl Component for HomePage {
                     // A click on empty map closes whatever the drawer shows, or, when it shows
                     // nothing, drops a pin there with its coordinates and address. A right-click
                     // always drops the pin.
+                    // A fuel station of its layer: its prices in the drawer.
+                    .on_item_tapped({
+                        let mut places = places.clone();
+                        let mut search = search.clone();
+                        let mut transit = transit.clone();
+                        move |(layer, item): (u64, u64)| {
+                            if layer != FUEL_LAYER {
+                                return;
+                            }
+                            let Some(station) = fuel_stations.by_item(item) else {
+                                return;
+                            };
+                            if *transit.planner_open.peek() {
+                                if *transit.picking.peek() {
+                                    haptic(Haptic::Select);
+                                    transit.set_endpoint(Endpoint {
+                                        name: station.title(),
+                                        lat: station.lat,
+                                        lon: station.lon,
+                                    });
+                                }
+                                return;
+                            }
+                            haptic(Haptic::Select);
+                            transit.close_view();
+                            search.reset(station.title());
+                            places.select_fuel_station(&station);
+                        }
+                    })
                     .on_marker_tapped({
                         let mut places = places.clone();
                         let mut search = search.clone();
@@ -168,11 +212,23 @@ impl Component for HomePage {
                         }
                     })
                     .on_map_tapped({
+                        let navigation_for_taps = navigation.clone();
                         let mut places = places.clone();
                         let mut search = search.clone();
                         let mut transit = transit.clone();
                         let platform = controller.platform.clone();
                         move |tap: MapTap| {
+                            // Guiding, picking a stop on the map: this is it.
+                            let mut nav = navigation_for_taps.clone();
+                            if *nav.picking_stop.peek() {
+                                haptic(Haptic::Select);
+                                nav.add_stop(Endpoint {
+                                    name: "Stop on the map".to_string(),
+                                    lat: tap.lat,
+                                    lon: tap.lon,
+                                });
+                                return;
+                            }
                             if *transit.planner_open.peek() {
                                 if *transit.picking.peek() {
                                     haptic(Haptic::Select);
@@ -223,11 +279,16 @@ impl Component for HomePage {
                 viewport_size: controller.viewport_size,
             })
             .child(Attribution {})
-            .child(LayersButton {
-                layers: layers.clone(),
-                open: layers_open,
-                top: 12.,
-            })
+            // The map controls stay off the screen while guiding: fewer things to read, nothing
+            // to hit by mistake.
+            .maybe_child((!navigating).then(|| {
+                LayersButton {
+                    layers: layers.clone(),
+                    open: layers_open,
+                    top: 12.,
+                }
+                .into_element()
+            }))
             // While guiding, the walk follows the location itself (and offers to re-centre).
             .maybe_child((location::AVAILABLE && !navigating).then(|| {
                 LocationButton {
@@ -243,12 +304,23 @@ impl Component for HomePage {
                 }
                 .into_element()
             }))
-            .child(FavoritesButton {
-                favorites,
-                places: places.clone(),
-                search: search.clone(),
-                transit: transit.clone(),
-            })
+            .maybe_child(fuel_on.then(|| {
+                FuelLayer {
+                    stations: fuel_stations,
+                    map: controller.clone(),
+                    places: places.clone(),
+                }
+                .into_element()
+            }))
+            .maybe_child((!navigating).then(|| {
+                FavoritesButton {
+                    favorites,
+                    places: places.clone(),
+                    search: search.clone(),
+                    transit: transit.clone(),
+                }
+                .into_element()
+            }))
             .child(PickBanner {
                 transit: transit.clone(),
             })
@@ -259,15 +331,22 @@ impl Component for HomePage {
             }))
             .child(NavigationBanner {})
             .child(NavigationBar {})
+            .child(SpeedPanel {})
+            .child(RoadPill {})
             .child(RecenterChip {})
+            .child(ParkingChip {})
+            .child(AlongPanel {})
             .child(FavoritesPage {
                 map: controller,
                 places,
                 search,
             })
-            .child(SettingsButton {
-                open: settings_open,
-            })
+            .maybe_child((!navigating).then(|| {
+                SettingsButton {
+                    open: settings_open,
+                }
+                .into_element()
+            }))
             .child(SettingsPage {
                 open: settings_open,
             })
@@ -288,6 +367,7 @@ struct PickBanner {
 
 impl Component for PickBanner {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         // Hooks before the early return: their count must not change between renders.
         let screen = use_screen();
         let picking = *self.transit.picking.read() && *self.transit.planner_open.read();
@@ -300,6 +380,8 @@ impl Component for PickBanner {
             (Field::To, false) => "Click the map to choose the destination",
             (Field::From, true) => "Tap the map to choose the start",
             (Field::To, true) => "Tap the map to choose the destination",
+            (Field::Stop(_), false) => "Click the map to choose the stop",
+            (Field::Stop(_), true) => "Tap the map to choose the stop",
         };
         // Centered over the part of the map the drawer doesn't cover; above the bottom sheet in
         // the compact layout.
@@ -379,6 +461,7 @@ struct ScaleBar {
 
 impl Component for ScaleBar {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let zoom = *self.zoom.read();
         let center = *self.center.read();
         let height = self.viewport_size.read().size.height;
@@ -398,12 +481,12 @@ impl Component for ScaleBar {
             // Above the Android navigation bar.
             .padding((2.0, 8.0, 4.0 + screen.insets.bottom, 8.0))
             .corner_radius((0.0f32, 6.0f32, 0.0f32, 0.0f32))
-            .background(Color::from_argb(200, 255, 255, 255))
+            .background(theme::chip())
             .child(
                 label()
                     .text(distance_label(metres))
                     .font_size(11.0)
-                    .color(Color::from_rgb(60, 60, 60)),
+                    .color(theme::text_muted()),
             )
             .child(
                 rect()
@@ -411,7 +494,7 @@ impl Component for ScaleBar {
                     .height(Size::px(4.0))
                     .border(
                         Border::new()
-                            .fill(Color::from_rgb(60, 60, 60))
+                            .fill(theme::text_muted())
                             .width(BorderWidth {
                                 top: 0.0,
                                 right: 1.5,
@@ -453,11 +536,12 @@ struct Attribution {}
 
 impl Component for Attribution {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let link = |text: &'static str, url: &'static str| {
             label()
                 .text(text)
                 .font_size(11.0)
-                .color(Color::from_rgb(60, 60, 60))
+                .color(theme::text_muted())
                 .cursor(CursorIcon::Pointer)
                 .on_press(move |_: Event<PressEventData>| crate::mobile::open_url(url))
         };
@@ -471,7 +555,7 @@ impl Component for Attribution {
             // Above the Android navigation bar.
             .padding((2.0, 8.0, 2.0 + screen.insets.bottom, 8.0))
             .corner_radius((6.0f32, 0.0f32, 0.0f32, 0.0f32))
-            .background(Color::from_argb(200, 255, 255, 255))
+            .background(theme::chip())
             .child(link("© OpenMapTiles", "https://openmaptiles.org/"))
             .child(link(
                 "© OpenStreetMap contributors",
@@ -488,6 +572,7 @@ struct SettingsButton {
 
 impl Component for SettingsButton {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let screen = use_screen();
         let mut open = self.open;
         rect()
@@ -499,7 +584,7 @@ impl Component for SettingsButton {
             .layer(Layer::Overlay)
             .padding((6.0f32, 12.0f32))
             .corner_radius(16.0f32)
-            .background(Color::from_argb(235, 255, 255, 255))
+            .background(theme::chip())
             .shadow((
                 0.0f32,
                 1.0f32,
@@ -519,13 +604,13 @@ impl Component for SettingsButton {
                 SvgViewer::new(lucide::settings())
                     .width(Size::px(15.))
                     .height(Size::px(15.))
-                    .color(Color::from_rgb(60, 60, 60)),
+                    .color(theme::text_muted()),
             )
             .child(
                 label()
                     .text("Settings")
                     .font_size(13.0)
-                    .color(Color::from_rgb(60, 60, 60)),
+                    .color(theme::text_muted()),
             )
     }
 }
@@ -541,6 +626,7 @@ struct FavoritesButton {
 
 impl Component for FavoritesButton {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let mut page_open = self.favorites.page_open;
         let mut places = self.places.clone();
         let mut search = self.search.clone();
@@ -555,7 +641,7 @@ impl Component for FavoritesButton {
             .layer(Layer::Overlay)
             .padding((6.0f32, 12.0f32))
             .corner_radius(16.0f32)
-            .background(Color::from_argb(235, 255, 255, 255))
+            .background(theme::chip())
             .shadow((
                 0.0f32,
                 1.0f32,
@@ -587,7 +673,7 @@ impl Component for FavoritesButton {
                 label()
                     .text("Favorites")
                     .font_size(13.0)
-                    .color(Color::from_rgb(60, 60, 60)),
+                    .color(theme::text_muted()),
             )
     }
 }
@@ -617,6 +703,7 @@ struct LocationButton {
 
 impl Component for LocationButton {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let screen = use_screen();
         let mut mode = use_state(|| LocationMode::Off);
         // Where the last recentre left the map; `None` until the first one since following
@@ -629,7 +716,7 @@ impl Component for LocationButton {
         let current = *mode.read();
 
         let (svg, color) = match current {
-            LocationMode::Off => (lucide::locate(), Color::from_rgb(60, 60, 60)),
+            LocationMode::Off => (lucide::locate(), theme::text_muted()),
             LocationMode::Follow => (lucide::locate_fixed(), Color::from_rgb(26, 115, 232)),
             LocationMode::Show => (lucide::locate(), Color::from_rgb(26, 115, 232)),
         };
@@ -646,7 +733,7 @@ impl Component for LocationButton {
             .height(Size::px(44.))
             .center()
             .corner_radius(22.0f32)
-            .background(Color::from_argb(245, 255, 255, 255))
+            .background(theme::chip())
             .shadow((
                 0.0f32,
                 1.0f32,

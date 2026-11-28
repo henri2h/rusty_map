@@ -2,6 +2,7 @@
 //! ([`TrackView`]) and every stop of one vehicle's run ([`TripView`]). Each fetches on mount and
 //! draws itself on the map.
 
+use crate::components::theme;
 use crate::mobile::{TOUCH, tap_padding, text_size};
 use freya::{icons::lucide, prelude::*};
 use map_component::{OverlayPath, OverlayStop, RouteOverlay};
@@ -18,7 +19,7 @@ use super::{
     journey::{self, Leg},
     osm_lines::{self, RouteInfo, RouteShape, TrackInfo},
     ui::{
-        ACCENT, LATE, LIVE, TEXT, TEXT_FAINT, TEXT_MUTED, clock_time, divider, icon, line_badge,
+        ACCENT, LATE, LIVE, clock_time, divider, icon, line_badge,
         rgb_or, section_title, show_on_map, status_line,
     },
 };
@@ -36,7 +37,7 @@ fn loading_line(text: &str) -> Element {
 
 fn failed_line(text: &str) -> Element {
     status_line(
-        icon(lucide::circle_alert(), TEXT_FAINT, 16.0).into_element(),
+        icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
         text,
     )
 }
@@ -58,6 +59,7 @@ pub struct TrackView {
 
 impl Component for TrackView {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let transit = use_consume::<TransitController>();
         let state = use_state({
             let from_tile = self.from_tile.clone();
@@ -122,7 +124,7 @@ impl Component for TrackView {
                         label()
                             .text("Tap a line for its whole route and stops. Data © OpenStreetMap contributors")
                             .font_size(text_size(11.0))
-                            .color(TEXT_FAINT)
+                            .color(theme::text_faint())
                             .margin((10.0f32, 0.0f32))
                             .into_element(),
                     );
@@ -158,7 +160,7 @@ fn track_header(info: &TrackInfo, kind_title: &str) -> Element {
                 .text(title)
                 .font_size(text_size(18.0))
                 .font_weight(FontWeight::BOLD)
-                .color(TEXT)
+                .color(theme::text())
                 .width(Size::fill()),
         )
         .maybe_child({
@@ -174,7 +176,7 @@ fn track_header(info: &TrackInfo, kind_title: &str) -> Element {
                 label()
                     .text(parts.join(" · "))
                     .font_size(text_size(12.0))
-                    .color(TEXT_MUTED)
+                    .color(theme::text_muted())
                     .into_element()
             })
         })
@@ -212,14 +214,14 @@ fn route_row(route: &RouteInfo, way_id: Option<u64>, transit: &TransitController
                     label()
                         .text(route.name.clone())
                         .font_size(text_size(13.0))
-                        .color(TEXT)
+                        .color(theme::text())
                         .width(Size::fill()),
                 )
                 .maybe_child(ends.map(|ends| {
                     label()
                         .text(ends)
                         .font_size(text_size(11.0))
-                        .color(TEXT_MUTED)
+                        .color(theme::text_muted())
                         .width(Size::fill())
                         .into_element()
                 }))
@@ -227,7 +229,7 @@ fn route_row(route: &RouteInfo, way_id: Option<u64>, transit: &TransitController
                     label()
                         .text(details)
                         .font_size(text_size(11.0))
-                        .color(TEXT_FAINT)
+                        .color(theme::text_faint())
                         .width(Size::fill())
                         .into_element()
                 })),
@@ -248,6 +250,7 @@ pub struct LineView {
 
 impl Component for LineView {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let transit = use_consume::<TransitController>();
         let state = use_state(|| Load::<RouteShape>::Loading);
         let mut open_stop = use_state::<Option<usize>>(|| None);
@@ -312,14 +315,14 @@ impl Component for LineView {
                                 .text(route.name.clone())
                                 .font_size(text_size(16.0))
                                 .font_weight(FontWeight::BOLD)
-                                .color(TEXT)
+                                .color(theme::text())
                                 .width(Size::fill()),
                         )
                         .maybe_child((!details.is_empty()).then(|| {
                             label()
                                 .text(details)
                                 .font_size(text_size(12.0))
-                                .color(TEXT_MUTED)
+                                .color(theme::text_muted())
                                 .into_element()
                         })),
                 )
@@ -339,7 +342,7 @@ impl Component for LineView {
                         label()
                             .text("Tap a stop for this line's next departures there.")
                             .font_size(text_size(11.0))
-                            .color(TEXT_FAINT)
+                            .color(theme::text_faint())
                             .margin((0.0f32, 0.0f32, 6.0f32, 0.0f32))
                             .into_element(),
                     );
@@ -373,7 +376,7 @@ impl Component for LineView {
                                     .text(name.clone())
                                     .width(Size::flex(1.0))
                                     .font_size(text_size(13.0))
-                                    .color(TEXT),
+                                    .color(theme::text()),
                             )
                             .child(icon(
                                 if is_open {
@@ -381,7 +384,7 @@ impl Component for LineView {
                                 } else {
                                     lucide::chevron_down()
                                 },
-                                TEXT_FAINT,
+                                theme::text_faint(),
                                 14.0,
                             ))
                             .into_element(),
@@ -485,6 +488,7 @@ pub struct TripView {
 
 impl Component for TripView {
     fn render(&self) -> impl IntoElement {
+        theme::use_theme();
         let transit = use_consume::<TransitController>();
         let favorites = use_try_consume::<Favorites>();
         let state = use_state(|| Load::<Leg>::Loading);
@@ -531,7 +535,7 @@ impl Component for TripView {
                         .width(Size::flex(1.0))
                         .font_size(text_size(16.0))
                         .font_weight(FontWeight::BOLD)
-                        .color(TEXT),
+                        .color(theme::text()),
                 ),
         );
         // Save this line, in this direction, at the stop it was opened from.
@@ -580,7 +584,7 @@ impl Component for TripView {
                                         )
                                     })
                                     .font_size(text_size(12.0))
-                                    .color(TEXT),
+                                    .color(theme::text()),
                             ),
                     )
                     .into_element()
@@ -639,7 +643,7 @@ fn trip_body(leg: &Leg, from_stop: &str) -> Vec<Element> {
         label()
             .text(facts.join(" · "))
             .font_size(text_size(12.0))
-            .color(TEXT_MUTED)
+            .color(theme::text_muted())
             .width(Size::fill())
             .margin((4.0f32, 0.0f32, 0.0f32, 0.0f32))
             .into_element(),
@@ -692,7 +696,7 @@ fn stop_row(
     } else {
         color
     };
-    let text_color = if passed { TEXT_FAINT } else { TEXT };
+    let text_color = if passed { theme::text_faint() } else { theme::text() };
     let dot = if here || first || last { 12.0 } else { 8.0 };
 
     rect()
@@ -731,7 +735,7 @@ fn stop_row(
                         .width(Size::px(dot))
                         .height(Size::px(dot))
                         .corner_radius(dot / 2.0)
-                        .background(Color::WHITE)
+                        .background(theme::surface())
                         .border(
                             Border::new()
                                 .fill(rail_color)
@@ -762,7 +766,7 @@ fn stop_row(
                     stop.time.map(clock_time).unwrap_or_default()
                 })
                 .font_size(text_size(12.0))
-                .color(if stop.cancelled { LATE } else { TEXT_MUTED }),
+                .color(if stop.cancelled { LATE } else { theme::text_muted() }),
         )
         .into_element()
 }
