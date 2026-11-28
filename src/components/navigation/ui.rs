@@ -1,6 +1,6 @@
-//! On screen: the Walk tab's route preview with its Start button ([`WalkRoute`]), and, while a
-//! walk is guided, the instruction banner, the bottom bar and the re-centre chip
-//! ([`NavigationOverlay`]).
+//! On screen: the Walk and Drive tabs' route preview with its Start button ([`RoutePreview`]),
+//! and, while a trip is guided, the instruction banner ([`NavigationBanner`]), the bottom bar
+//! ([`NavigationBar`]) and the re-centre chip ([`RecenterChip`]).
 
 use std::{
     hash::{Hash, Hasher},
@@ -24,7 +24,7 @@ use super::{
     NavigationController, ROUTE_COLOR,
     maneuvers::{ManeuverKind, distance_text, instruction_text, maneuver_icon},
     profile_view::ElevationProfile,
-    route::{IGN_SOURCE_URL, RouteSource, WalkRoute as Route, fetch_walk_route},
+    route::{IGN_SOURCE_URL, Profile, Route, RouteSource, fetch_route},
 };
 
 const TEXT: Color = Color::from_rgb(32, 33, 36);
@@ -48,7 +48,7 @@ fn icon(svg: bytes::Bytes, color: Color, size: f32) -> SvgViewer {
         .color(color)
 }
 
-// ─── Route preview (Directions, Walk tab) ────────────────────────────────────
+// ─── Route preview (Directions, Walk and Drive tabs) ─────────────────────────
 
 #[derive(Clone, PartialEq)]
 enum Load {
@@ -57,32 +57,35 @@ enum Load {
     Failed,
 }
 
-/// The walk from `from` to `to`: on the map, its time and length, its instructions, Start.
+/// The `profile` route from `from` to `to`: on the map, its time and length, its
+/// instructions, Start.
 #[derive(PartialEq)]
-pub struct WalkRoute {
+pub struct RoutePreview {
     pub from: Endpoint,
     pub to: Endpoint,
+    pub profile: Profile,
 }
 
-impl Component for WalkRoute {
+impl Component for RoutePreview {
     fn render(&self) -> impl IntoElement {
         let scroll = use_consume::<SheetScroll>();
         let mut nav = use_consume::<NavigationController>();
         let state = use_state(|| Load::Loading);
 
+        let profile = self.profile;
         use_hook({
             let (from, to) = (self.from.clone(), self.to.clone());
             let mut state = state;
             let mut map = nav.map.clone();
             move || {
                 spawn(async move {
-                    match fetch_walk_route((from.lat, from.lon), (to.lat, to.lon)).await {
+                    match fetch_route(profile, (from.lat, from.lon), (to.lat, to.lon)).await {
                         Ok(route) => {
                             show_on_map(&mut map, preview_overlay(&route));
                             state.set(Load::Ready(route));
                         }
                         Err(err) => {
-                            log::warn!("[navigation] walk route failed: {err:?}");
+                            log::warn!("[navigation] {profile:?} route failed: {err:?}");
                             state.set(Load::Failed);
                         }
                     }
@@ -94,11 +97,19 @@ impl Component for WalkRoute {
         let body: Vec<Element> = match &*state.read() {
             Load::Loading => vec![status_line(
                 CircularLoader::new().size(16.0).into_element(),
-                "Finding a walking route…",
+                match profile {
+                    Profile::Walk => "Finding a walking route…",
+                    Profile::Bike => "Finding a cycling route…",
+                    Profile::Car => "Finding a driving route…",
+                },
             )],
             Load::Failed => vec![status_line(
                 icon(lucide::circle_alert(), TEXT_FAINT, 16.0).into_element(),
-                "Couldn't find a walking route",
+                match profile {
+                    Profile::Walk => "Couldn't find a walking route",
+                    Profile::Bike => "Couldn't find a cycling route",
+                    Profile::Car => "Couldn't find a driving route",
+                },
             )],
             Load::Ready(route) => {
                 let mut body = vec![summary(route), {
@@ -127,13 +138,16 @@ impl Component for WalkRoute {
                         )
                         .into_element()
                 }];
-                body.push(
-                    ElevationProfile {
-                        points: Rc::new(route.points.clone()),
-                        length_m: route.distance_m,
-                    }
-                    .into_element(),
-                );
+                // Climbs matter on foot and in the saddle; a car doesn't mind them.
+                if profile != Profile::Car {
+                    body.push(
+                        ElevationProfile {
+                            points: Rc::new(route.points.clone()),
+                            length_m: route.distance_m,
+                        }
+                        .into_element(),
+                    );
+                }
                 body.extend(route.maneuvers.iter().map(|maneuver| {
                     step_row(
                         maneuver.kind,
@@ -154,14 +168,18 @@ impl Component for WalkRoute {
             .children(body)
             .child({
                 // The router that answered, credited.
-                let (text, url) = match &*state.read() {
-                    Load::Ready(route) if route.source == RouteSource::Ign => {
+                let (text, url) = match (&*state.read(), profile) {
+                    (Load::Ready(route), Profile::Walk) if route.source == RouteSource::Ign => {
                         ("Route: IGN Géoplateforme · elevation: IGN", IGN_SOURCE_URL)
                     }
-                    _ => (
+                    (Load::Ready(route), Profile::Car) if route.source == RouteSource::Ign => {
+                        ("Route: IGN Géoplateforme", IGN_SOURCE_URL)
+                    }
+                    (_, Profile::Walk | Profile::Bike) => (
                         "Route: Transitous · data sources · elevation: IGN",
                         SOURCES_URL,
                     ),
+                    (_, Profile::Car) => ("Route: Transitous · data sources", SOURCES_URL),
                 };
                 rect()
                     .cursor(CursorIcon::Pointer)
@@ -178,7 +196,7 @@ impl Component for WalkRoute {
             ((endpoint.lat * 1e6) as i64).hash(&mut hasher);
             ((endpoint.lon * 1e6) as i64).hash(&mut hasher);
         }
-        "walk".hash(&mut hasher);
+        self.profile.hash(&mut hasher);
         DiffKey::U64(hasher.finish())
     }
 }
@@ -203,7 +221,15 @@ fn summary(route: &Route) -> Element {
         .cross_align(Alignment::Center)
         .spacing(8.0)
         .margin((0.0f32, 0.0f32, 10.0f32, 0.0f32))
-        .child(icon(lucide::footprints(), TEXT_MUTED, 18.0))
+        .child(icon(
+            match route.profile {
+                Profile::Walk => lucide::footprints(),
+                Profile::Bike => lucide::bike(),
+                Profile::Car => lucide::car(),
+            },
+            TEXT_MUTED,
+            18.0,
+        ))
         .child(
             label()
                 .text(duration_text(route.duration_s as i64))

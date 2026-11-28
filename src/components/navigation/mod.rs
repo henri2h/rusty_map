@@ -1,9 +1,9 @@
-//! Walking navigation: a route from Transitous (`route`), turned into instructions
-//! (`maneuvers`), followed fix by fix (`session`), guided on screen (`ui`).
+//! Walking and driving navigation: a route from IGN or Transitous (`route`), turned into
+//! instructions (`maneuvers`), followed fix by fix (`session`), guided on screen (`ui`).
 //!
-//! [`NavigationController`] holds the walk being guided. `HomePage` provides it; the Directions
-//! sheet's Walk tab starts it (`ui::WalkRoute`), and `ui::NavigationOverlay` follows the
-//! location readings while it runs: progress, re-routing, the map, the banner.
+//! [`NavigationController`] holds the trip being guided. `HomePage` provides it; the Directions
+//! sheet's Walk and Drive tabs start it (`ui::RoutePreview`), and `ui::NavigationBanner` follows
+//! the location readings while it runs: progress, re-routing, the map, the banner.
 
 pub mod elevation;
 pub(crate) mod geo;
@@ -14,7 +14,7 @@ pub mod session;
 pub mod streets;
 pub mod ui;
 
-use std::{rc::Rc, time::Duration};
+use std::rc::Rc;
 
 use freya::prelude::*;
 use map_component::{
@@ -31,23 +31,34 @@ use crate::{
 
 use self::{
     geo::point_at,
-    route::{WalkRoute, fetch_walk_route},
-    session::{Progress, Status, Update},
+    route::{Profile, Route, fetch_route},
+    session::{Progress, Status, Tuning, Update},
 };
 
-/// At most one re-route this often: the router is a shared community service.
-const REROUTE_EVERY: Duration = Duration::from_secs(30);
 const ROUTE_COLOR: Color = Color::from_rgb(26, 115, 232);
-/// Zoom following starts at (closer if the map already is).
+/// Zoom following a walk starts at (closer if the map already is).
 const FOLLOW_ZOOM: f32 = 17.0;
+/// Driving: the zoom followed at a crawl, and at motorway speed and beyond.
+const DRIVE_ZOOM_SLOW: f32 = 17.0;
+const DRIVE_ZOOM_FAST: f32 = 14.5;
+/// Speeds (m/s) between which the driving zoom eases from slow to fast.
+const DRIVE_SLOW_MPS: f64 = 5.0;
+const DRIVE_FAST_MPS: f64 = 30.0;
+/// The driving zoom only follows the speed once it's this far from the target: small speed
+/// changes don't keep the map breathing in and out.
+const DRIVE_ZOOM_STEP: f32 = 0.4;
+/// Driving: the map centres this many seconds ahead of the car along the route (at most
+/// [`LOOK_AHEAD_MAX_M`]), so more of the road ahead shows than of the road behind.
+const LOOK_AHEAD_S: f64 = 6.0;
+const LOOK_AHEAD_MAX_M: f64 = 250.0;
 /// Screen kept clear of the banner and bottom bar when centring on the walker.
 const BANNER_HEIGHT: f32 = 140.0;
 const BOTTOM_BAR_HEIGHT: f32 = 96.0;
 
-/// The walk being guided.
+/// The trip being guided.
 #[derive(Clone, PartialEq)]
 pub struct Session {
-    pub route: Rc<WalkRoute>,
+    pub route: Rc<Route>,
     pub destination: Endpoint,
     pub progress: Progress,
     /// After the latest fix; `None` until the first one.
@@ -102,9 +113,9 @@ impl NavigationController {
     }
 
     /// Starts guiding `route` to `destination`: location on, screen kept awake.
-    pub fn start(&mut self, route: WalkRoute, destination: Endpoint) {
+    pub fn start(&mut self, route: Route, destination: Endpoint) {
         location::set_tracking(true);
-        location::simulate_walk(route.points.clone());
+        location::simulate_route(route.points.clone(), simulated_speed(route.profile));
         keep_screen_on(true);
         haptic(Haptic::Toggle);
         draw_remaining(&mut self.map, &route, 0.0);
@@ -155,7 +166,7 @@ impl NavigationController {
                     location::stop_simulation();
                     haptic(Haptic::Toggle);
                 }
-                _ if update.advanced => haptic(Haptic::Select),
+                _ if update.advanced || update.warn => haptic(Haptic::Select),
                 _ => {}
             }
             draw_remaining(&mut self.map, &walk.route, update.along_m);
@@ -168,12 +179,15 @@ impl NavigationController {
                     walk.following = false;
                 } else {
                     let zoom = *self.map.zoom.peek();
-                    let zoom = if walk.followed_to.is_none() {
-                        zoom.max(FOLLOW_ZOOM)
-                    } else {
-                        zoom
+                    let first = walk.followed_to.is_none();
+                    let (zoom, (lon, lat)) = match walk.route.profile {
+                        Profile::Walk | Profile::Bike => (
+                            if first { zoom.max(FOLLOW_ZOOM) } else { zoom },
+                            (fix.lon, fix.lat),
+                        ),
+                        Profile::Car => drive_view(&walk.route, &update, (fix.lon, fix.lat), zoom),
                     };
-                    let point = lonlat_to_world(fix.lon, fix.lat);
+                    let point = lonlat_to_world(lon, lat);
                     self.map.fit_world_bounds(
                         (point, point),
                         Insets {
@@ -199,11 +213,8 @@ impl NavigationController {
         let Some(session) = session.as_mut() else {
             return;
         };
-        if session.rerouting
-            || session
-                .rerouted_at
-                .is_some_and(|at| now - at < REROUTE_EVERY.as_secs_f64())
-        {
+        let every = Tuning::of(session.route.profile).reroute_every_s;
+        if session.rerouting || session.rerouted_at.is_some_and(|at| now - at < every) {
             return;
         }
         session.rerouting = true;
@@ -219,10 +230,14 @@ async fn reroute_task(
     mut map: MapController,
 ) {
     while let Some(from) = requests.recv().await {
-        let Some(destination) = session.peek().as_ref().map(|s| s.destination.clone()) else {
+        let Some((destination, profile)) = session
+            .peek()
+            .as_ref()
+            .map(|s| (s.destination.clone(), s.route.profile))
+        else {
             continue;
         };
-        let result = fetch_walk_route(from, (destination.lat, destination.lon)).await;
+        let result = fetch_route(profile, from, (destination.lat, destination.lon)).await;
         let mut current = session.write();
         // Ended meanwhile, or another walk started.
         let Some(walk) = current
@@ -244,8 +259,39 @@ async fn reroute_task(
     }
 }
 
+/// Where the map follows a car to: the zoom for its speed (kept unless it's moved
+/// [`DRIVE_ZOOM_STEP`] off), and a point a few seconds ahead of it along the route — while on
+/// the route; off it, the car itself.
+fn drive_view(route: &Route, update: &Update, fix: (f64, f64), zoom: f32) -> (f32, (f64, f64)) {
+    let fast = ((update.speed_mps - DRIVE_SLOW_MPS) / (DRIVE_FAST_MPS - DRIVE_SLOW_MPS))
+        .clamp(0.0, 1.0) as f32;
+    let target = DRIVE_ZOOM_SLOW + (DRIVE_ZOOM_FAST - DRIVE_ZOOM_SLOW) * fast;
+    let zoom = if (zoom - target).abs() >= DRIVE_ZOOM_STEP {
+        target
+    } else {
+        zoom
+    };
+    let center = if update.status == Status::OnRoute {
+        let ahead = (update.speed_mps * LOOK_AHEAD_S).min(LOOK_AHEAD_MAX_M);
+        point_at(&route.points, &route.along, update.along_m + ahead)
+    } else {
+        fix
+    };
+    (zoom, center)
+}
+
+/// The speed the desktop simulation travels a `profile` route at, metres per second.
+fn simulated_speed(profile: Profile) -> f64 {
+    match profile {
+        Profile::Walk => 1.4,
+        Profile::Bike => 5.0,
+        // ~65 km/h: quick enough to see the zoom and warnings at work.
+        Profile::Car => 18.0,
+    }
+}
+
 /// Draws what's left of `route` from `along` metres on.
-fn draw_remaining(map: &mut MapController, route: &WalkRoute, along: f64) {
+fn draw_remaining(map: &mut MapController, route: &Route, along: f64) {
     let start = point_at(&route.points, &route.along, along);
     let first_ahead = route.along.partition_point(|distance| *distance <= along);
     let remaining: Vec<(f64, f64)> = std::iter::once(start)

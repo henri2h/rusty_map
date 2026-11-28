@@ -53,8 +53,8 @@ pub fn set_tracking(enabled: bool) {
     }
 }
 
-/// Desktop has no location source: with `RUSTY_MAP_SIMULATE_WALK` set, starting walking
-/// navigation walks fake fixes along its route instead (see [`simulate_walk`]).
+/// Desktop has no location source: with `RUSTY_MAP_SIMULATE_WALK` set, starting navigation
+/// (walking or driving) travels fake fixes along its route instead (see [`simulate_route`]).
 pub fn simulating() -> bool {
     !AVAILABLE && std::env::var_os("RUSTY_MAP_SIMULATE_WALK").is_some()
 }
@@ -62,10 +62,10 @@ pub fn simulating() -> bool {
 /// Bumped to stop a running simulation.
 static SIMULATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Walks fake fixes along `points` (`(lon, lat)`) at 1.4 m/s, one a second, a few metres off
-/// the line, with one 60 m detour from 40% to 50% of the way (enough to go off the route and
+/// Travels fake fixes along `points` (`(lon, lat)`) at `speed_mps`, one a second, a few metres
+/// off the line, with one 60 m detour from 40% to 50% of the way (enough to go off the route and
 /// re-route). Replaces any simulation already running. Only when [`simulating`].
-pub fn simulate_walk(points: Vec<(f64, f64)>) {
+pub fn simulate_route(points: Vec<(f64, f64)>, speed_mps: f64) {
     use crate::components::navigation::geo::{bearing, cumulative, point_at};
     use std::sync::atomic::Ordering;
 
@@ -101,13 +101,13 @@ pub fn simulate_walk(points: Vec<(f64, f64)>) {
                 bearing: Some(heading.to_degrees() as f32),
             }));
             std::thread::sleep(std::time::Duration::from_secs(1));
-            walked += 1.4;
+            walked += speed_mps;
             second += 1;
         }
     });
 }
 
-/// Stops [`simulate_walk`].
+/// Stops [`simulate_route`].
 pub fn stop_simulation() {
     SIMULATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }

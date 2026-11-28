@@ -92,6 +92,8 @@ pub enum TravelMode {
     #[default]
     Transit,
     Walk,
+    Bike,
+    Car,
 }
 
 #[derive(Clone, PartialEq)]

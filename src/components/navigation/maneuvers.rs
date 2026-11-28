@@ -39,6 +39,17 @@ pub enum ManeuverKind {
     /// Round a roundabout, leaving by `Maneuver::exit`.
     Roundabout,
     Stairs,
+    /// At a fork, the left or right branch (driving: a motorway split).
+    KeepLeft,
+    KeepRight,
+    /// Onto a slip road joining a motorway or expressway.
+    RampLeft,
+    RampRight,
+    /// Off a motorway or expressway by its exit.
+    ExitLeft,
+    ExitRight,
+    /// Into the traffic of the road being joined.
+    Merge,
     Arrive,
 }
 
@@ -115,12 +126,24 @@ pub struct GivenStep {
 }
 
 /// An OSRM-style instruction (`type`, `modifier`), as IGN's router gives it. Valhalla also
-/// says "continue" or "fork" with a side: the side decides.
+/// says "continue" or "end of road" with a side: the side decides. Driving routes add forks,
+/// ramps on and off motorways and merges, each with a side.
 pub fn kind_from_instruction(kind: &str, modifier: Option<&str>) -> ManeuverKind {
+    let left = modifier.is_some_and(|modifier| modifier.contains("left"));
     match kind {
         "depart" => return ManeuverKind::Depart,
         "arrive" => return ManeuverKind::Arrive,
         "roundabout" | "rotary" | "roundabout turn" => return ManeuverKind::Roundabout,
+        "fork" if left => return ManeuverKind::KeepLeft,
+        "fork" if modifier.is_some_and(|modifier| modifier.contains("right")) => {
+            return ManeuverKind::KeepRight;
+        }
+        "on ramp" if left => return ManeuverKind::RampLeft,
+        "on ramp" => return ManeuverKind::RampRight,
+        // Exits are on the right, unless said otherwise.
+        "off ramp" if left => return ManeuverKind::ExitLeft,
+        "off ramp" => return ManeuverKind::ExitRight,
+        "merge" => return ManeuverKind::Merge,
         _ => {}
     }
     match modifier {
@@ -345,6 +368,13 @@ pub fn instruction_text(maneuver: &Maneuver, destination: &str) -> String {
             None => onto("Go round the roundabout"),
         },
         ManeuverKind::Stairs => "Take the stairs".to_string(),
+        ManeuverKind::KeepLeft => onto("Keep left"),
+        ManeuverKind::KeepRight => onto("Keep right"),
+        ManeuverKind::RampLeft => onto("Take the ramp on the left"),
+        ManeuverKind::RampRight => onto("Take the ramp on the right"),
+        ManeuverKind::ExitLeft => onto("Take the exit on the left"),
+        ManeuverKind::ExitRight => onto("Take the exit on the right"),
+        ManeuverKind::Merge => onto("Merge"),
         ManeuverKind::Arrive if destination.is_empty() => "Arrive".to_string(),
         ManeuverKind::Arrive => format!("Arrive at {destination}"),
     }
@@ -377,7 +407,7 @@ fn compass_word(heading: f64) -> &'static str {
 
 pub fn maneuver_icon(kind: ManeuverKind) -> Bytes {
     match kind {
-        ManeuverKind::Depart => lucide::footprints(),
+        ManeuverKind::Depart => lucide::navigation(),
         ManeuverKind::Continue => lucide::arrow_up(),
         ManeuverKind::SlightLeft => lucide::arrow_up_left(),
         ManeuverKind::Left | ManeuverKind::SharpLeft => lucide::corner_up_left(),
@@ -386,17 +416,26 @@ pub fn maneuver_icon(kind: ManeuverKind) -> Bytes {
         ManeuverKind::UTurn => lucide::undo_2(),
         ManeuverKind::Roundabout => lucide::rotate_cw(),
         ManeuverKind::Stairs => lucide::footprints(),
+        ManeuverKind::KeepLeft | ManeuverKind::RampLeft | ManeuverKind::ExitLeft => {
+            lucide::arrow_up_left()
+        }
+        ManeuverKind::KeepRight | ManeuverKind::RampRight | ManeuverKind::ExitRight => {
+            lucide::arrow_up_right()
+        }
+        ManeuverKind::Merge => lucide::merge(),
         ManeuverKind::Arrive => lucide::flag(),
     }
 }
 
-/// `"120 m"`, `"1.4 km"`, rounded the way walking distances are read.
+/// `"120 m"`, `"1.4 km"`, `"23 km"`, rounded the way distances are read.
 pub fn distance_text(metres: f64) -> String {
     if metres < 50.0 {
         format!("{} m", (metres / 5.0).round() as i64 * 5)
     } else if metres < 1000.0 {
         format!("{} m", (metres / 10.0).round() as i64 * 10)
-    } else {
+    } else if metres < 10_000.0 {
         format!("{:.1} km", metres / 1000.0)
+    } else {
+        format!("{} km", (metres / 1000.0).round() as i64)
     }
 }

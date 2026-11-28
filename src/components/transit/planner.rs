@@ -11,7 +11,7 @@ use map_component::util::{tiles::background_delay, viewport::center_to_lonlat};
 
 use crate::components::{
     favorites::Favorites,
-    navigation::ui::WalkRoute,
+    navigation::{route::Profile, ui::RoutePreview},
     place::humanize,
     search::favorite_chip,
     search::util::search::{self, SearchResult},
@@ -148,7 +148,7 @@ impl Component for Planner {
                     .into_element()
             }))
             .child(mode_tabs(mode_state, mode))
-            // A walk leaves now: no departure time to pick.
+            // A walk, a ride or a drive leaves now: no departure time to pick.
             .maybe_child((mode == TravelMode::Transit).then(|| {
                 rect()
                     .margin((10.0f32, 0.0f32, 0.0f32, 4.0f32))
@@ -169,23 +169,30 @@ impl Component for Planner {
                 (Some(from), Some(to), TravelMode::Transit) => {
                     Some(Itineraries { from, to, when }.into_element())
                 }
-                (Some(from), Some(to), TravelMode::Walk) => Some(
-                    rect()
-                        .vertical()
-                        .width(Size::fill())
-                        .height(Size::fill())
-                        // Clear of the Transit / Walk tabs: no departure-time row between them
-                        // here, as there is for transit.
-                        .padding((16.0f32, 0.0f32, 0.0f32, 0.0f32))
-                        .child(WalkRoute { from, to })
-                        .into_element(),
-                ),
+                (Some(from), Some(to), TravelMode::Walk | TravelMode::Bike | TravelMode::Car) => {
+                    let profile = match mode {
+                        TravelMode::Bike => Profile::Bike,
+                        TravelMode::Car => Profile::Car,
+                        _ => Profile::Walk,
+                    };
+                    Some(
+                        rect()
+                            .vertical()
+                            .width(Size::fill())
+                            .height(Size::fill())
+                            // Clear of the mode tabs: no departure-time row between them here,
+                            // as there is for transit.
+                            .padding((16.0f32, 0.0f32, 0.0f32, 0.0f32))
+                            .child(RoutePreview { from, to, profile })
+                            .into_element(),
+                    )
+                }
                 _ => None,
             })
     }
 }
 
-/// Transit / Walk, side by side: how the journey is planned.
+/// Transit / Walk / Bike / Drive, side by side: how the journey is planned.
 fn mode_tabs(mut state: State<TravelMode>, current: TravelMode) -> Element {
     let tab = |mode: TravelMode, svg: bytes::Bytes, text: &'static str| {
         let selected = mode == current;
@@ -199,8 +206,8 @@ fn mode_tabs(mut state: State<TravelMode>, current: TravelMode) -> Element {
             .horizontal()
             .main_align(Alignment::Center)
             .cross_align(Alignment::Center)
-            .spacing(6.0)
-            .padding((tap_padding(6.0), 8.0))
+            .spacing(5.0)
+            .padding((tap_padding(6.0), 4.0))
             .corner_radius(18.0f32)
             .background(background)
             .cursor(CursorIcon::Pointer)
@@ -228,6 +235,8 @@ fn mode_tabs(mut state: State<TravelMode>, current: TravelMode) -> Element {
         .margin((10.0f32, 0.0f32, 0.0f32, 0.0f32))
         .child(tab(TravelMode::Transit, lucide::train_front(), "Transit"))
         .child(tab(TravelMode::Walk, lucide::footprints(), "Walk"))
+        .child(tab(TravelMode::Bike, lucide::bike(), "Bike"))
+        .child(tab(TravelMode::Car, lucide::car(), "Drive"))
         .into_element()
 }
 

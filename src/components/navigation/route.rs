@@ -1,9 +1,9 @@
-//! Walking routes. First from IGN's Géoplateforme router (`bdtopo-valhalla`, pedestrian, as
-//! IGN's own Cartes app asks it): real turn-by-turn instructions on BD TOPO, France only. Else
-//! (abroad, or IGN failing) from Transitous' `plan`: with only `directModes=WALK` (and no transit
-//! modes, so it doesn't search connections), its `direct` answer is the walk alone — one leg
-//! whose steps carry street names and their own paths but no turns (see `maneuvers`, which
-//! derives them from those paths).
+//! Walking, cycling and driving routes. First from IGN's Géoplateforme router
+//! (`bdtopo-valhalla`, as IGN's own Cartes app asks it: pedestrian shortest, car fastest): real
+//! turn-by-turn instructions on BD TOPO, France only. IGN has no bicycle profile, so bike routes,
+//! like the others abroad or when IGN fails, come from Transitous' `plan`: with only
+//! `directModes=WALK`, `BIKE` or `CAR` (and no transit modes, so it doesn't search connections), its `direct` answer is the trip alone — one leg whose steps carry street names
+//! and their own paths but no turns (see `maneuvers`, which derives them from those paths).
 
 use serde::Deserialize;
 
@@ -16,8 +16,43 @@ use super::{
 };
 use crate::components::transit::{decode_polyline, get_json, on_background};
 
-/// The longest walk asked for: three hours.
-const MAX_WALK_S: u32 = 3 * 3600;
+/// How a route is travelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Profile {
+    Walk,
+    Bike,
+    Car,
+}
+
+impl Profile {
+    /// IGN's `profile` and `optimization`; `None` for what IGN doesn't route (bicycles).
+    fn ign(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            // Shortest, as IGN's own app does for pedestrians.
+            Self::Walk => Some(("pedestrian", "shortest")),
+            Self::Bike => None,
+            Self::Car => Some(("car", "fastest")),
+        }
+    }
+
+    /// Transitous' `directModes`.
+    fn transitous_mode(self) -> &'static str {
+        match self {
+            Self::Walk => "WALK",
+            Self::Bike => "BIKE",
+            Self::Car => "CAR",
+        }
+    }
+
+    /// The longest trip asked for.
+    fn max_duration_s(self) -> u32 {
+        match self {
+            Self::Walk => 3 * 3600,
+            Self::Bike => 6 * 3600,
+            Self::Car => 12 * 3600,
+        }
+    }
+}
 
 const IGN_API: &str = "https://data.geopf.fr/navigation/itineraire";
 const IGN_USER_AGENT: &str = concat!("rusty_map/", env!("CARGO_PKG_VERSION"), " (map@carnot.cc)");
@@ -33,7 +68,8 @@ pub enum RouteSource {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct WalkRoute {
+pub struct Route {
+    pub profile: Profile,
     /// `(lon, lat)` path.
     pub points: Vec<(f64, f64)>,
     /// Metres along the path at each point.
@@ -44,13 +80,17 @@ pub struct WalkRoute {
     pub source: RouteSource,
 }
 
-impl WalkRoute {
-    /// Walking pace the router assumed, metres per second.
+impl Route {
+    /// Average speed the router assumed, metres per second.
     pub fn pace(&self) -> f64 {
         if self.duration_s > 0.0 {
             self.distance_m / self.duration_s
         } else {
-            1.3
+            match self.profile {
+                Profile::Walk => 1.3,
+                Profile::Bike => 4.5,
+                Profile::Car => 13.0,
+            }
         }
     }
 
@@ -60,26 +100,38 @@ impl WalkRoute {
     }
 }
 
-/// The walk from `from` to `to`, both `(lat, lon)`: IGN's, else Transitous'.
-pub async fn fetch_walk_route(from: (f64, f64), to: (f64, f64)) -> Result<WalkRoute, FetchError> {
-    match fetch_ign(from, to).await {
+/// The `profile` route from `from` to `to`, both `(lat, lon)`: IGN's, else Transitous'.
+pub async fn fetch_route(
+    profile: Profile,
+    from: (f64, f64),
+    to: (f64, f64),
+) -> Result<Route, FetchError> {
+    let Some(ign) = profile.ign() else {
+        return fetch_transitous(profile, from, to).await;
+    };
+    match fetch_ign(ign, profile, from, to).await {
         Ok(route) => Ok(route),
         Err(err) => {
             log::info!("[navigation] IGN route unavailable ({err:?}), asking Transitous");
-            fetch_transitous(from, to).await
+            fetch_transitous(profile, from, to).await
         }
     }
 }
 
-async fn fetch_ign(from: (f64, f64), to: (f64, f64)) -> Result<WalkRoute, FetchError> {
+/// `(ign_profile, optimization)`: see [`Profile::ign`].
+async fn fetch_ign(
+    (ign_profile, optimization): (&'static str, &'static str),
+    profile: Profile,
+    from: (f64, f64),
+    to: (f64, f64),
+) -> Result<Route, FetchError> {
     on_background(async move {
         let response = map_component::util::tiles::client()
             .get(IGN_API)
             .query(&[
                 ("resource", "bdtopo-valhalla".to_string()),
-                ("profile", "pedestrian".to_string()),
-                // Walking: shortest, as IGN's own app does for pedestrians.
-                ("optimization", "shortest".to_string()),
+                ("profile", ign_profile.to_string()),
+                ("optimization", optimization.to_string()),
                 ("start", format!("{},{}", from.1, from.0)),
                 ("end", format!("{},{}", to.1, to.0)),
                 ("geometryFormat", "geojson".to_string()),
@@ -100,7 +152,7 @@ async fn fetch_ign(from: (f64, f64), to: (f64, f64)) -> Result<WalkRoute, FetchE
             log::warn!("[navigation] unexpected IGN response: {err}");
             FetchError::InvalidData
         })?;
-        parse_ign(json).ok_or(FetchError::InvalidData)
+        parse_ign(json, profile).ok_or(FetchError::InvalidData)
     })
     .await
 }
@@ -152,6 +204,10 @@ struct IgnNameJson {
     nom_1_droite: String,
     #[serde(default)]
     nom_1_gauche: String,
+    /// The road's number ("A13", "D906"): what a driver reads on the signs, and often all
+    /// there is of a motorway's name.
+    #[serde(default)]
+    cpx_numero: String,
 }
 
 /// A step's road names: normally an object, but IGN also sends them as a string holding a
@@ -169,13 +225,14 @@ fn ign_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<IgnName
             IgnNameJson {
                 nom_1_droite: field("nom_1_droite").unwrap_or_default(),
                 nom_1_gauche: field("nom_1_gauche").unwrap_or_default(),
+                cpx_numero: field("cpx_numero").unwrap_or_default(),
             }
         }
         value => serde_json::from_value(value).unwrap_or_default(),
     })
 }
 
-fn parse_ign(json: IgnRouteJson) -> Option<WalkRoute> {
+fn parse_ign(json: IgnRouteJson, profile: Profile) -> Option<Route> {
     let steps: Vec<GivenStep> = json
         .portions
         .into_iter()
@@ -188,12 +245,17 @@ fn parse_ign(json: IgnRouteJson) -> Option<WalkRoute> {
             } else {
                 &name.nom_1_droite
             };
+            // Driving: the road number for an unnamed road (a motorway, a ramp onto it).
+            let street = pretty_street(raw).or_else(|| {
+                let number = name.cpx_numero.trim();
+                (profile == Profile::Car && !number.is_empty()).then(|| number.to_string())
+            });
             GivenStep {
                 kind: kind_from_instruction(
                     &step.instruction.kind,
                     step.instruction.modifier.as_deref(),
                 ),
-                street: pretty_street(raw),
+                street,
                 exit: step.instruction.exit,
                 points: step.geometry.coordinates,
             }
@@ -209,7 +271,8 @@ fn parse_ign(json: IgnRouteJson) -> Option<WalkRoute> {
     } else {
         *along.last()?
     };
-    Some(WalkRoute {
+    Some(Route {
+        profile,
         points,
         along,
         distance_m,
@@ -219,18 +282,22 @@ fn parse_ign(json: IgnRouteJson) -> Option<WalkRoute> {
     })
 }
 
-async fn fetch_transitous(from: (f64, f64), to: (f64, f64)) -> Result<WalkRoute, FetchError> {
+async fn fetch_transitous(
+    profile: Profile,
+    from: (f64, f64),
+    to: (f64, f64),
+) -> Result<Route, FetchError> {
     on_background(async move {
         let query = [
             ("fromPlace", format!("{},{}", from.0, from.1)),
             ("toPlace", format!("{},{}", to.0, to.1)),
-            ("directModes", "WALK".to_string()),
+            ("directModes", profile.transitous_mode().to_string()),
             ("transitModes", String::new()),
-            ("maxDirectTime", MAX_WALK_S.to_string()),
+            ("maxDirectTime", profile.max_duration_s().to_string()),
             ("detailedLegs", "true".to_string()),
         ];
         let response: PlanJson = get_json("/v6/plan", &query).await?;
-        parse(response).ok_or(FetchError::InvalidData)
+        parse(response, profile).ok_or(FetchError::InvalidData)
     })
     .await
 }
@@ -275,7 +342,7 @@ struct PolylineJson {
     precision: u32,
 }
 
-fn parse(response: PlanJson) -> Option<WalkRoute> {
+fn parse(response: PlanJson, profile: Profile) -> Option<Route> {
     let itinerary = response.direct.into_iter().next()?;
     let mut steps = Vec::new();
     let mut fallback = Vec::new();
@@ -310,7 +377,8 @@ fn parse(response: PlanJson) -> Option<WalkRoute> {
     if distance_m <= 0.0 {
         distance_m = *along.last()?;
     }
-    Some(WalkRoute {
+    Some(Route {
+        profile,
         points,
         along,
         distance_m,
@@ -318,4 +386,44 @@ fn parse(response: PlanJson) -> Option<WalkRoute> {
         maneuvers,
         source: RouteSource::Transitous,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::navigation::maneuvers::ManeuverKind;
+
+    fn ign(file: &str, profile: Profile) -> Route {
+        let json: IgnRouteJson = serde_json::from_str(file).expect("IGN fixture parses");
+        parse_ign(json, profile).expect("IGN fixture has a route")
+    }
+
+    /// Paris → Versailles by car, as IGN answered it: the motorway's ramp and exit come out as
+    /// such, not as slight turns.
+    #[test]
+    fn car_route_has_ramps_and_exits() {
+        let route = ign(include_str!("testdata/ign_car.json"), Profile::Car);
+        assert_eq!(route.profile, Profile::Car);
+        assert!(route.distance_m > 25_000.0);
+        let kinds: Vec<ManeuverKind> = route.maneuvers.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds.first(), Some(&ManeuverKind::Depart));
+        assert_eq!(kinds.last(), Some(&ManeuverKind::Arrive));
+        assert!(kinds.contains(&ManeuverKind::RampLeft), "{kinds:?}");
+        assert!(kinds.contains(&ManeuverKind::ExitRight), "{kinds:?}");
+        assert!(kinds.contains(&ManeuverKind::KeepLeft), "{kinds:?}");
+        // Instructions sit in order along the path.
+        assert!(route.maneuvers.windows(2).all(|pair| pair[0].at <= pair[1].at));
+    }
+
+    #[test]
+    fn walk_fixture_still_parses() {
+        let route = ign(include_str!("testdata/ign_walk.json"), Profile::Walk);
+        assert!(route.maneuvers.len() > 2);
+    }
+
+    #[test]
+    fn bike_skips_ign() {
+        assert_eq!(Profile::Bike.ign(), None);
+        assert_eq!(Profile::Bike.transitous_mode(), "BIKE");
+    }
 }
