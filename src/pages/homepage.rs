@@ -578,12 +578,14 @@ impl Component for SettingsButton {
         rect()
             .position(
                 Position::new_absolute()
-                    .top(92. + screen.controls_top())
+                    .top(12. + 2.0 * MAP_BUTTON_STEP + screen.controls_top())
                     .right(12.),
             )
             .layer(Layer::Overlay)
-            .padding((6.0f32, 12.0f32))
-            .corner_radius(16.0f32)
+            .width(Size::px(MAP_BUTTON))
+            .height(Size::px(MAP_BUTTON))
+            .corner_radius(MAP_BUTTON / 2.0)
+            .center()
             .background(theme::chip())
             .shadow((
                 0.0f32,
@@ -600,20 +602,21 @@ impl Component for SettingsButton {
                 haptic(Haptic::Press);
                 open.set(true);
             })
+            .a11y_alt("Settings")
             .child(
                 SvgViewer::new(lucide::settings())
-                    .width(Size::px(15.))
-                    .height(Size::px(15.))
-                    .color(theme::text_muted()),
-            )
-            .child(
-                label()
-                    .text("Settings")
-                    .font_size(13.0)
+                    .width(Size::px(MAP_ICON))
+                    .height(Size::px(MAP_ICON))
                     .color(theme::text_muted()),
             )
     }
 }
+
+/// The map's round buttons down the right edge (layers, favorites, settings): their size, the
+/// distance from one's top to the next's, and their icons' size.
+pub const MAP_BUTTON: f32 = if crate::mobile::TOUCH { 46.0 } else { 38.0 };
+pub const MAP_BUTTON_STEP: f32 = MAP_BUTTON + 10.0;
+pub const MAP_ICON: f32 = if crate::mobile::TOUCH { 21.0 } else { 18.0 };
 
 /// Map control opening the favorites page.
 #[derive(PartialEq)]
@@ -635,12 +638,14 @@ impl Component for FavoritesButton {
         rect()
             .position(
                 Position::new_absolute()
-                    .top(52. + screen.controls_top())
+                    .top(12. + MAP_BUTTON_STEP + screen.controls_top())
                     .right(12.),
             )
             .layer(Layer::Overlay)
-            .padding((6.0f32, 12.0f32))
-            .corner_radius(16.0f32)
+            .width(Size::px(MAP_BUTTON))
+            .height(Size::px(MAP_BUTTON))
+            .corner_radius(MAP_BUTTON / 2.0)
+            .center()
             .background(theme::chip())
             .shadow((
                 0.0f32,
@@ -663,17 +668,12 @@ impl Component for FavoritesButton {
                 places.clear();
                 page_open.set(true);
             })
+            .a11y_alt("Favorites")
             .child(
                 SvgViewer::new(lucide::star())
-                    .width(Size::px(15.))
-                    .height(Size::px(15.))
+                    .width(Size::px(MAP_ICON))
+                    .height(Size::px(MAP_ICON))
                     .color(Color::from_rgb(242, 153, 0)),
-            )
-            .child(
-                label()
-                    .text("Favorites")
-                    .font_size(13.0)
-                    .color(theme::text_muted()),
             )
     }
 }

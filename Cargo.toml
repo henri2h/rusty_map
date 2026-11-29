@@ -44,6 +44,8 @@ debug = true
 members = ["crates/map_component"]
 
 [features]
+# Desktop builds sized as on a phone (`mobile::TOUCH`), to check touch layouts without one.
+touch-preview = []
 hotreload = ["freya/hotreload"]
 # On-screen frame timings (FPS, layout/render/present) — for profiling on a phone, where there's no
 # profiler at hand. `cargo ndk ... build --features perf-overlay`, or see AndroidApp/Justfile.

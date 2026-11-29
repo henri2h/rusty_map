@@ -3,6 +3,7 @@
 //! drawn on the map.
 
 use crate::components::theme;
+use crate::components::search::{find_places, place_row};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use freya::{icons::lucide, prelude::*};
@@ -16,9 +17,8 @@ use crate::components::{
         route::{Profile, RouteOptions},
         ui::RoutePreview,
     },
-    place::humanize,
     search::favorite_chip,
-    search::util::search::{self, SearchResult},
+    search::util::search::SearchResult,
     sheet::{Detent, SheetState},
 };
 
@@ -84,11 +84,13 @@ impl Component for Planner {
         let stops = transit.stops.read().clone();
         let active = *transit.active_field.read();
         let picking = *transit.picking.read();
-        let shortcuts = favorite_shortcuts(&transit);
+
         let when_state = transit.when;
         let when = *when_state.read();
         let mode_state = transit.mode;
         let mode = *mode_state.read();
+        // One row under the fields: add a stop (not by public transport), then saved places.
+        let shortcuts = shortcut_row(&transit, mode != TravelMode::Transit);
         let trip_open = *transit.trip_open.read();
 
         let hint = match (active, &from, &to) {
@@ -131,7 +133,8 @@ impl Component for Planner {
                     .horizontal()
                     .content(Content::flex())
                     .width(Size::fill())
-                    .cross_align(Alignment::Center)
+                    // Top, not centre: suggestions opening under a field mustn't move ⇅.
+                    .cross_align(Alignment::Start)
                     .spacing(6.0)
                     .child(
                         rect()
@@ -160,32 +163,13 @@ impl Component for Planner {
                                 active: active == Field::To,
                                 picking: picking && active == Field::To,
                             })
-                            .maybe_child((mode != TravelMode::Transit).then(|| {
-                                let mut transit = transit.clone();
-                                rect()
-                                    .horizontal()
-                                    .cross_align(Alignment::Center)
-                                    .spacing(6.0)
-                                    .padding((tap_padding(2.0), 6.0))
-                                    .cursor(CursorIcon::Pointer)
-                                    .on_press(move |_: Event<PressEventData>| {
-                                        haptic(Haptic::Press);
-                                        transit.add_stop();
-                                    })
-                                    .child(icon(lucide::plus(), theme::accent(), 16.0))
-                                    .child(
-                                        label()
-                                            .text("Add stop")
-                                            .font_size(text_size(13.0))
-                                            .color(theme::accent()),
-                                    )
-                                    .into_element()
-                            })),
                     )
                     .child(
                         Button::new()
                             .flat()
                             .maybe(!TOUCH, |button| button.compact())
+                            // Level with the gap between the start and destination fields.
+                            .margin((if TOUCH { 30.0 } else { 22.0 }, 0.0, 0.0, 0.0))
                             .on_press(move |_: Event<PressEventData>| transit.swap_endpoints())
                             .child(icon(lucide::arrow_up_down(), theme::text_muted(), 18.0)),
                     ),
@@ -249,6 +233,17 @@ impl Component for Planner {
                 _ => None,
             })
     }
+}
+
+/// Where suggestions are measured from, `(lat, lon)`: the device, else the map's middle.
+fn search_origin(transit: &TransitController) -> (f64, f64) {
+    crate::location::current_fix().map_or_else(
+        || {
+            let (lon, lat) = center_to_lonlat(*transit.map.center.peek());
+            (lat, lon)
+        },
+        |fix| (fix.lat, fix.lon),
+    )
 }
 
 /// A stop's field, with a ✕ to drop it.
@@ -395,12 +390,37 @@ fn avoid_chips(mut options: State<RouteOptions>) -> Element {
 }
 
 /// Saved places as chips: one tap fills the active field (start or destination).
-fn favorite_shortcuts(transit: &TransitController) -> Option<Element> {
-    let favorites = try_consume_context::<Favorites>()?;
-    let list = favorites.list.read().clone();
-    if list.is_empty() {
+fn shortcut_row(transit: &TransitController, stops: bool) -> Option<Element> {
+    let list = try_consume_context::<Favorites>()
+        .map(|favorites| favorites.list.read().clone())
+        .unwrap_or_default();
+    if list.is_empty() && !stops {
         return None;
     }
+    let add_stop = stops.then(|| {
+        let mut transit = transit.clone();
+        rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(4.0)
+            .padding((tap_padding(5.0), 12.0))
+            .corner_radius(16.0f32)
+            .background(theme::accent_tint())
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_: Event<PressEventData>| {
+                haptic(Haptic::Press);
+                transit.add_stop();
+            })
+            .child(icon(lucide::plus(), theme::accent(), 15.0))
+            .child(
+                label()
+                    .text("Add stop")
+                    .font_size(text_size(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .color(theme::accent()),
+            )
+            .into_element()
+    });
     let chips = list.into_iter().map(|favorite| {
         let mut transit = transit.clone();
         let name = favorite.name.clone();
@@ -419,8 +439,15 @@ fn favorite_shortcuts(transit: &TransitController) -> Option<Element> {
             .width(Size::fill())
             .height(Size::auto())
             .show_scrollbar(false)
-            .margin((8.0f32, 0.0f32, 0.0f32, 0.0f32))
-            .child(rect().horizontal().spacing(6.0).children(chips))
+            .margin((10.0f32, 0.0f32, 0.0f32, 0.0f32))
+            .child(
+                rect()
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .spacing(6.0)
+                    .maybe_child(add_stop)
+                    .children(chips),
+            )
             .into_element(),
     )
 }
@@ -447,6 +474,47 @@ impl Component for EndpointField {
         let results = use_state::<Vec<SearchResult>>(Vec::new);
         let task = use_state::<Option<TaskHandle>>(|| None);
         let field = self.field;
+        let input_id = use_a11y();
+        let has_text = !query.read().is_empty();
+        // Tapped to type: emptied for the new place (the current one shown faintly instead),
+        // given back on leaving without choosing one; and on a phone, the sheet rises for it.
+        let focus = use_focus(input_id);
+        use_side_effect({
+            let endpoint = self.endpoint.clone();
+            let mut query = query;
+            let mut editing = transit.editing;
+            move || {
+                let focused = focus.read().is_focused();
+                let current = endpoint.as_ref().map(|endpoint| endpoint.name.clone());
+                if focused {
+                    editing.set_if_modified(Some(field));
+                    if current.as_deref() == Some(query.peek().as_str()) {
+                        query.set(String::new());
+                    }
+                } else {
+                    if *editing.peek() == Some(field) {
+                        editing.set(None);
+                    }
+                    if query.peek().is_empty()
+                        && let Some(name) = current
+                    {
+                        query.set(name);
+                    }
+                }
+            }
+        });
+        let focused = focus.read().is_focused();
+        // Just emptied with its ✕ (and so drawn anew): it takes the keyboard.
+        let focus_now = use_hook({
+            let mut request = transit.focus_request;
+            move || {
+                let asked = *request.peek() == Some(field);
+                if asked {
+                    request.set(None);
+                }
+                asked
+            }
+        });
 
         let on_validate = {
             let mut transit = transit.clone();
@@ -464,13 +532,14 @@ impl Component for EndpointField {
                     results.set(Vec::new());
                     return;
                 }
-                let bias = Some(center_to_lonlat(*transit.map.center.peek()));
-                let platform = transit.map.platform.clone();
+                // The main search's, nearest first.
+                let origin = search_origin(&transit);
+                let map = transit.map.clone();
                 task.set(Some(spawn(async move {
                     background_delay(SEARCH_DEBOUNCE).await;
-                    if let Ok(list) = search::search_address(text, bias).await {
-                        results.set(list.into_iter().take(5).collect());
-                        platform.request_redraw();
+                    if let Ok(list) = find_places(text, &map, origin).await {
+                        results.set(list.into_iter().take(6).collect());
+                        map.platform.request_redraw();
                     }
                 })));
             }
@@ -489,55 +558,79 @@ impl Component for EndpointField {
         };
         let border = if self.active { ACCENT } else { theme::divider() };
 
-        let suggestions: Vec<Element> = results
-            .read()
-            .iter()
-            .map(|result| {
+        // Typing into a field: the device's position first (the usual start, or end), then
+        // places as the main search lists them, nearest first.
+        let origin = search_origin(&transit);
+        let sprites = transit.map.sprites.read().clone();
+        let here = (focused && !self.endpoint.as_ref().is_some_and(Endpoint::is_here)).then(|| {
+            let mut transit = transit.clone();
+            let mut results = results;
+            let fix = crate::location::current_fix();
+            let waiting = fix.is_none();
+            rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(12.0)
+                .padding((tap_padding(7.0), 8.0))
+                .cursor(CursorIcon::Pointer)
+                .on_press(move |_: Event<PressEventData>| {
+                    haptic(Haptic::Select);
+                    transit.stop_picking();
+                    transit.active_field.set(field);
+                    results.set(Vec::new());
+                    match crate::location::current_fix() {
+                        Some(fix) => transit.set_endpoint(Endpoint::here(fix)),
+                        // No fix yet: location on, and the field filled once one comes.
+                        None => transit.await_location(field),
+                    }
+                })
+                .child(
+                    rect()
+                        .width(Size::px(36.0))
+                        .height(Size::px(36.0))
+                        .corner_radius(18.0f32)
+                        .center()
+                        .background(theme::accent_tint())
+                        .child(icon(lucide::locate_fixed(), ACCENT, 18.0)),
+                )
+                .child(
+                    rect()
+                        .vertical()
+                        .child(
+                            label()
+                                .text(super::controller::YOUR_LOCATION)
+                                .font_size(text_size(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .color(theme::text()),
+                        )
+                        .maybe_child(waiting.then(|| {
+                            label()
+                                .text("Turns on location")
+                                .font_size(text_size(12.0))
+                                .color(theme::text_muted())
+                                .into_element()
+                        })),
+                )
+                .into_element()
+        });
+        let suggestions: Vec<Element> = here
+            .into_iter()
+            .chain(results.read().iter().map(|result| {
                 let mut transit = transit.clone();
                 let mut results = results;
-                let subtitle = [humanize(&result.category), result.display_name.clone()]
-                    .into_iter()
-                    .filter(|part| !part.is_empty() && part != result.title())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
                 let endpoint = Endpoint {
                     name: result.title().to_string(),
                     lat: result.lat,
                     lon: result.lon,
                 };
-                Button::new()
-                    .flat()
-                    .width(Size::fill())
-                    .on_press(move |_: Event<PressEventData>| {
-                        transit.stop_picking();
-                        transit.active_field.set(field);
-                        transit.set_endpoint(endpoint.clone());
-                        results.set(Vec::new());
-                    })
-                    .child(
-                        rect()
-                            .vertical()
-                            .width(Size::fill())
-                            .child(
-                                label()
-                                    .text(result.title().to_string())
-                                    .font_size(text_size(13.0))
-                                    .color(theme::text())
-                                    .max_lines(1)
-                                    .text_overflow(TextOverflow::Ellipsis),
-                            )
-                            .maybe_child((!subtitle.is_empty()).then(|| {
-                                label()
-                                    .text(subtitle)
-                                    .font_size(text_size(11.0))
-                                    .color(theme::text_muted())
-                                    .max_lines(1)
-                                    .text_overflow(TextOverflow::Ellipsis)
-                                    .into_element()
-                            })),
-                    )
-                    .into_element()
-            })
+                place_row(result, origin, sprites.as_deref(), move || {
+                    haptic(Haptic::Select);
+                    transit.stop_picking();
+                    transit.active_field.set(field);
+                    transit.set_endpoint(endpoint.clone());
+                    results.set(Vec::new());
+                })
+            }))
             .collect();
 
         rect()
@@ -549,49 +642,87 @@ impl Component for EndpointField {
                     .content(Content::flex())
                     .width(Size::fill())
                     .cross_align(Alignment::Center)
-                    .padding((0.0f32, 4.0f32, 0.0f32, 10.0f32))
-                    .corner_radius(10.0f32)
+                    .padding((0.0f32, 2.0f32, 0.0f32, 12.0f32))
+                    .corner_radius(12.0f32)
                     .border(
                         Border::new()
                             .fill(border)
                             .width(if self.active { 2.0 } else { 1.0 })
                             .alignment(BorderAlignment::Inner),
                     )
-                    .child(icon(dot_svg, dot_color, 16.0))
+                    .child(icon(dot_svg, dot_color, if TOUCH { 18.0 } else { 16.0 }))
                     .child(
                         rect().width(Size::flex(1.0)).child(
                             Input::new(query)
-                                .placeholder(placeholder)
+                                // Being replaced: the place it holds, faintly.
+                                .placeholder(match (&self.endpoint, focused) {
+                                    (Some(endpoint), true) => endpoint.name.clone(),
+                                    _ => placeholder.to_string(),
+                                })
                                 .flat()
+                                // A thumb's height on a phone.
+                                .maybe(TOUCH, |input| input.expanded())
+                                .a11y_id(input_id)
+                                .auto_focus(focus_now)
+                                // Typing in it: one tap empties it (tapping it already empties
+                                // it for a new place, so not shown otherwise — less clutter).
+                                .maybe(has_text && focused, |input| {
+                                    let mut transit = transit.clone();
+                                    let mut query = query;
+                                    let mut results = results;
+                                    input.trailing(
+                                        rect()
+                                            .padding(6.0f32)
+                                            .corner_radius(16.0f32)
+                                            .cursor(CursorIcon::Pointer)
+                                            // The input claims the pointer otherwise.
+                                            .on_pointer_down(|e: Event<PointerEventData>| {
+                                                e.stop_propagation()
+                                            })
+                                            .on_press(move |e: Event<PressEventData>| {
+                                                e.stop_propagation();
+                                                e.prevent_default();
+                                                haptic(Haptic::Press);
+                                                query.set(String::new());
+                                                results.set(Vec::new());
+                                                transit.clear_field(field);
+                                            })
+                                            .child(icon(
+                                                lucide::x(),
+                                                theme::text_muted(),
+                                                if TOUCH { 20.0 } else { 16.0 },
+                                            )),
+                                    )
+                                })
                                 .theme_colors(
                                     InputColorsThemePartial::new()
                                         .background(Color::TRANSPARENT)
                                         .focus_background(Color::TRANSPARENT)
                                         .border_fill(Color::TRANSPARENT)
-                                        .focus_border_fill(Color::TRANSPARENT),
+                                        .focus_border_fill(Color::TRANSPARENT)
+                                        .color(theme::text())
+                                        .placeholder_color(theme::text_faint()),
                                 )
                                 .width(Size::fill())
                                 .on_validate(on_validate),
                         ),
                     )
                     .child({
-                        // Toggles map picking for this field; filled while it's on.
+                        // Toggles map picking for this field; filled while it's on. An icon, not
+                        // a padded button: the field's own height is the touch target.
                         let picking = self.picking;
-                        let mut button = Button::new().maybe(!TOUCH, |button| button.compact());
-                        button = if picking {
-                            button.filled()
-                        } else {
-                            button.flat()
-                        };
-                        button
-                            .on_press({
-                                let mut transit = transit.clone();
-                                move |_: Event<PressEventData>| {
-                                    if picking {
-                                        transit.stop_picking();
-                                    } else {
-                                        transit.start_picking(field);
-                                    }
+                        let mut transit = transit.clone();
+                        rect()
+                            .padding(if TOUCH { 9.0f32 } else { 6.0f32 })
+                            .corner_radius(18.0f32)
+                            .background(if picking { ACCENT } else { Color::TRANSPARENT })
+                            .cursor(CursorIcon::Pointer)
+                            .on_press(move |_: Event<PressEventData>| {
+                                haptic(Haptic::Press);
+                                if picking {
+                                    transit.stop_picking();
+                                } else {
+                                    transit.start_picking(field);
                                 }
                             })
                             .child(icon(
@@ -603,7 +734,7 @@ impl Component for EndpointField {
                                 } else {
                                     theme::text_faint()
                                 },
-                                16.0,
+                                if TOUCH { 20.0 } else { 16.0 },
                             ))
                     }),
             )

@@ -19,7 +19,7 @@ use crate::{
         Endpoint, SOURCES_URL, clock_time, duration_text, show_on_map, status_line,
     },
     location::{self, Reading},
-    mobile::{Haptic, haptic, is_back, tap_padding, text_size, use_screen},
+    mobile::{Haptic, TOUCH, haptic, is_back, tap_padding, text_size, use_screen},
 };
 
 use super::{
@@ -31,7 +31,7 @@ use super::{
     geo::point_at,
     maneuvers::{
         Lane, LaneDirection, ManeuverKind, distance_text, instruction_text, lane_icon,
-        maneuver_icon,
+        icon_for, maneuver_icon,
     },
     profile_view::ElevationProfile,
     route::{
@@ -170,26 +170,30 @@ impl Component for RoutePreview {
                     let route = route.clone();
                     let destination = self.to.clone();
                     let stops = self.stops.clone();
-                    Button::new()
-                        .filled()
+                    // The one thing this sheet is for: the app's strong blue, a thumb tall.
+                    rect()
                         .width(Size::fill())
+                        .height(Size::px(if TOUCH { 52.0 } else { 40.0 }))
+                        .corner_radius(26.0f32)
+                        .background(START_BLUE)
+                        .shadow((0.0f32, 2.0f32, 6.0f32, 0.0f32, Color::from_argb(60, 0, 0, 0)))
+                        .horizontal()
+                        .main_align(Alignment::Center)
+                        .cross_align(Alignment::Center)
+                        .spacing(8.0)
+                        .margin((0.0f32, 0.0f32, 8.0f32, 0.0f32))
+                        .cursor(CursorIcon::Pointer)
                         .on_press(move |_: Event<PressEventData>| {
+                            haptic(Haptic::Press);
                             nav.start(route.clone(), destination.clone(), stops.clone(), options)
                         })
+                        .child(icon(lucide::navigation(), Color::WHITE, 18.0))
                         .child(
-                            rect()
-                                .horizontal()
-                                .cross_align(Alignment::Center)
-                                .spacing(8.0)
-                                .padding((tap_padding(4.0), 0.0))
-                                .child(icon(lucide::navigation(), Color::WHITE, 16.0))
-                                .child(
-                                    label()
-                                        .text("Start")
-                                        .font_size(text_size(14.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .color(Color::WHITE),
-                                ),
+                            label()
+                                .text("Start")
+                                .font_size(text_size(16.0))
+                                .font_weight(FontWeight::BOLD)
+                                .color(Color::WHITE),
                         )
                         .into_element()
                 });
@@ -205,8 +209,9 @@ impl Component for RoutePreview {
                 }
                 body.extend(route.maneuvers.iter().map(|maneuver| {
                     step_row(
-                        maneuver.kind,
+                        icon_for(maneuver),
                         &instruction_text(maneuver, &self.to.name),
+                        &maneuver.roads,
                         maneuver.towards.as_deref(),
                         maneuver.distance_m,
                     )
@@ -319,10 +324,12 @@ fn alternatives_row(
                 )
                 .child(
                     label()
-                        .text(if slower >= 1 {
+                        .text(if route.duration_s <= fastest {
+                            format!("Fastest · {}", distance_text(route.distance_m))
+                        } else if slower >= 1 {
                             format!("+{slower} min · {}", distance_text(route.distance_m))
                         } else {
-                            format!("Fastest · {}", distance_text(route.distance_m))
+                            format!("+<1 min · {}", distance_text(route.distance_m))
                         })
                         .font_size(text_size(11.0))
                         .color(theme::text_muted())
@@ -370,7 +377,7 @@ fn summary(route: &Route) -> Element {
         .horizontal()
         .cross_align(Alignment::Center)
         .spacing(8.0)
-        .margin((0.0f32, 0.0f32, 10.0f32, 0.0f32))
+        .margin((4.0f32, 2.0f32, 12.0f32, 2.0f32))
         .child(icon(
             match route.profile {
                 Profile::Walk => lucide::footprints(),
@@ -401,31 +408,52 @@ fn summary(route: &Route) -> Element {
 }
 
 /// One instruction in the preview list, with what the signposts there say under it.
-fn step_row(kind: ManeuverKind, text: &str, towards: Option<&str>, distance_m: f64) -> Element {
+fn step_row(
+    svg: bytes::Bytes,
+    text: &str,
+    roads: &[String],
+    towards: Option<&str>,
+    distance_m: f64,
+) -> Element {
     rect()
         .horizontal()
         .content(Content::flex())
         .width(Size::fill())
         .cross_align(Alignment::Center)
         .spacing(12.0)
-        .padding((tap_padding(8.0), 0.0))
+        .padding((tap_padding(9.0), 2.0))
+        // A line between rows, not a box round each.
         .border(
             Border::new()
                 .fill(theme::divider())
-                .width(1.0)
+                .width(BorderWidth {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 1.0,
+                    left: 0.0,
+                })
                 .alignment(BorderAlignment::Inner),
         )
-        .child(icon(maneuver_icon(kind), theme::text_muted(), 18.0))
+        .child(icon(svg, theme::text_muted(), 20.0))
         .child(
             rect()
                 .vertical()
                 .width(Size::flex(1.0))
+                .spacing(3.0)
                 .child(
                     label()
                         .text(text.to_string())
-                        .font_size(text_size(13.0))
+                        .font_size(text_size(14.0))
                         .color(theme::text()),
                 )
+                // The road numbers, as plates like the signs'.
+                .maybe_child((!roads.is_empty()).then(|| {
+                    rect()
+                        .horizontal()
+                        .spacing(4.0)
+                        .children(roads.iter().take(3).map(|road| road_plate(road)))
+                        .into_element()
+                }))
                 .maybe_child(towards.map(|towards| {
                     label()
                         .text(format!("Towards {towards}"))
@@ -490,14 +518,15 @@ impl Component for NavigationBanner {
 
         // The next instruction, how far it is, which lanes lead there, what the signs say, and
         // the one after when it follows close behind.
-        let (kind, text, distance, lanes, towards, then) = if walk.arrived {
+        let (svg, text, distance, lanes, towards, then, roads) = if walk.arrived {
             (
-                ManeuverKind::Arrive,
+                maneuver_icon(ManeuverKind::Arrive),
                 format!("You've arrived at {}", walk.destination.name),
                 None,
                 Vec::new(),
                 None,
                 None,
+                Vec::new(),
             )
         } else {
             let index = walk.update.map_or(0, |update| update.maneuver);
@@ -519,14 +548,15 @@ impl Component for NavigationBanner {
                 .maneuvers
                 .get(index + 1)
                 .filter(|_| maneuver.distance_m <= then_within(walk.route.profile))
-                .map(|next| (next.kind, instruction_text(next, &walk.destination.name)));
+                .map(|next| (icon_for(next), instruction_text(next, &walk.destination.name)));
             (
-                maneuver.kind,
+                icon_for(maneuver),
                 instruction_text(maneuver, &walk.destination.name),
                 Some(distance),
                 lanes,
                 maneuver.towards.clone(),
                 then,
+                maneuver.roads.clone(),
             )
         };
         let (banner_color, banner_off) = if walk.night {
@@ -543,6 +573,8 @@ impl Component for NavigationBanner {
             (Some("Off route"), banner_off)
         } else if walk.update.is_none() && !walk.arrived {
             (Some("Waiting for your location…"), banner_color)
+        } else if walk.gps_lost && !walk.arrived {
+            (Some("No GPS signal: estimating your position"), banner_color)
         } else if !walk.arrived
             && walk
                 .compass
@@ -563,7 +595,7 @@ impl Component for NavigationBanner {
             .content(Content::flex())
             .cross_align(Alignment::Center)
             .spacing(14.0)
-            .child(icon(maneuver_icon(kind), Color::WHITE, 36.0))
+            .child(icon(svg, Color::WHITE, 36.0))
             .child(
                 rect()
                     .vertical()
@@ -585,7 +617,17 @@ impl Component for NavigationBanner {
                             .max_lines(2)
                             .text_overflow(TextOverflow::Ellipsis),
                     )
-                    .maybe_child(towards.map(|towards| signpost_plate(&towards)))
+                    // The road numbers it leads onto, as on the signs, then where the signs
+                    // point.
+                    .maybe_child((!roads.is_empty() || towards.is_some()).then(|| {
+                        rect()
+                            .horizontal()
+                            .cross_align(Alignment::Center)
+                            .spacing(6.0)
+                            .children(roads.iter().take(2).map(|road| road_plate(road)))
+                            .maybe_child(towards.map(|towards| signpost_plate(&towards)))
+                            .into_element()
+                    }))
                     .maybe_child(subtitle.map(|subtitle| {
                         label()
                             .text(subtitle)
@@ -612,7 +654,7 @@ impl Component for NavigationBanner {
             ))
             .vertical()
             .child(main)
-            .maybe_child(then.map(|(kind, text)| {
+            .maybe_child(then.map(|(svg, text)| {
                 // A darker strip under the banner: the turn right after this one.
                 rect()
                     .width(Size::fill())
@@ -629,7 +671,7 @@ impl Component for NavigationBanner {
                             .font_weight(FontWeight::BOLD)
                             .color(Color::WHITE),
                     )
-                    .child(icon(maneuver_icon(kind), Color::WHITE, 20.0))
+                    .child(icon(svg, Color::WHITE, 20.0))
                     .child(
                         label()
                             .text(text)
@@ -681,8 +723,39 @@ fn signpost_plate(towards: &str) -> Element {
 
 /// The black on road signs (they stay white, night or day, as on the road).
 const SIGN_TEXT: Color = Color::from_rgb(32, 33, 36);
+/// A road number as French signs show it: red for motorways (A) and national roads (N),
+/// yellow for departmental ones (D), green for European routes (E), blue for metropolitan
+/// ones (M), white otherwise.
+fn road_plate(road: &str) -> Element {
+    let (background, foreground) = match road.chars().next() {
+        Some('A') | Some('N') => (Color::from_rgb(200, 32, 38), Color::WHITE),
+        Some('D') => (Color::from_rgb(250, 204, 21), SIGN_TEXT),
+        Some('E') => (Color::from_rgb(0, 128, 72), Color::WHITE),
+        Some('M') => (Color::from_rgb(0, 120, 190), Color::WHITE),
+        _ => (Color::WHITE, SIGN_TEXT),
+    };
+    rect()
+        .padding((1.0f32, 6.0f32))
+        .corner_radius(4.0f32)
+        .background(background)
+        .child(
+            label()
+                .text(road.to_string())
+                .font_size(text_size(11.0))
+                .font_weight(FontWeight::BOLD)
+                .color(foreground),
+        )
+        .into_element()
+}
+
+/// The Start button's blue: the same day or night, the app's call to action.
+const START_BLUE: Color = Color::from_rgb(26, 115, 232);
+
 /// French motorway signs' blue.
 const MOTORWAY_SIGN: Color = Color::from_rgb(0, 82, 160);
+
+/// Room the guidance banner takes at the top, kept clear by panels rising with the keyboard.
+const BANNER_CLEARANCE: f32 = 150.0;
 
 /// Lanes are shown this close to the instruction they lead to.
 const LANES_SHOWN_WITHIN_M: f64 = 1500.0;
@@ -940,6 +1013,13 @@ impl Component for SpeedPanel {
             (false, true) => (BAR_NIGHT, Color::WHITE, Color::from_rgb(170, 174, 180)),
             (false, false) => (Color::WHITE, theme::text(), theme::text_muted()),
         };
+        // In a speed camera danger zone: how much of it is left (never where the camera is).
+        let zone_left = trip.zone.zip(trip.update).and_then(|(index, update)| {
+            trip.route
+                .danger_zones
+                .get(index)
+                .map(|zone| (zone.end_m - update.along_m).max(0.0))
+        });
 
         rect()
             .position(
@@ -948,57 +1028,91 @@ impl Component for SpeedPanel {
                     .left(12.),
             )
             .layer(Layer::OverlayLevel(2))
-            .horizontal()
-            .cross_align(Alignment::Center)
             .spacing(8.0)
-            .child(
-                rect()
-                    .width(Size::px(SPEED_SIZE))
-                    .height(Size::px(SPEED_SIZE))
-                    .corner_radius(SPEED_SIZE / 2.0)
-                    .background(surface)
-                    .shadow((0.0f32, 1.0f32, 6.0f32, 0.0f32, Color::from_argb(70, 0, 0, 0)))
-                    .center()
-                    .child(
-                        label()
-                            .text(kmh.map_or("–".to_string(), |kmh| kmh.to_string()))
-                            .font_size(text_size(20.0))
-                            .font_weight(FontWeight::BOLD)
-                            .color(figure),
-                    )
-                    .child(
-                        label()
-                            .text("km/h")
-                            .font_size(text_size(10.0))
-                            .color(unit),
-                    ),
-            )
-            .maybe_child(limit.map(|limit| {
-                // A French limit sign: red ring, black figure on white.
-                rect()
-                    .width(Size::px(LIMIT_SIZE))
-                    .height(Size::px(LIMIT_SIZE))
-                    .corner_radius(LIMIT_SIZE / 2.0)
-                    .background(Color::WHITE)
-                    .border(
-                        Border::new()
-                            .fill(OVER_LIMIT)
-                            .width(5.0)
-                            .alignment(BorderAlignment::Inner),
-                    )
-                    .shadow((0.0f32, 1.0f32, 6.0f32, 0.0f32, Color::from_argb(70, 0, 0, 0)))
-                    .center()
-                    .child(
-                        label()
-                            .text(limit.to_string())
-                            .font_size(text_size(17.0))
-                            .font_weight(FontWeight::BOLD)
-                            .color(SIGN_TEXT),
-                    )
-                    .into_element()
-            }))
+            .maybe_child(zone_left.map(danger_zone_pill))
+            .child(speed_row(kmh, limit, (surface, figure, unit)))
             .into_element()
     }
+}
+
+/// "Danger zone", and how far it goes on: a speed camera somewhere ahead in it.
+fn danger_zone_pill(left_m: f64) -> Element {
+    rect()
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(6.0)
+        .padding((6.0f32, 12.0f32))
+        .corner_radius(16.0f32)
+        .background(super::DANGER_ZONE_COLOR)
+        .shadow((0.0f32, 1.0f32, 6.0f32, 0.0f32, Color::from_argb(70, 0, 0, 0)))
+        .child(icon(lucide::triangle_alert(), SIGN_TEXT, 16.0))
+        .child(
+            label()
+                .text(format!("Danger zone · {}", distance_text(left_m)))
+                .font_size(text_size(14.0))
+                .font_weight(FontWeight::BOLD)
+                .color(SIGN_TEXT),
+        )
+        .into_element()
+}
+
+/// The current speed, and the limit sign beside it.
+fn speed_row(
+    kmh: Option<u32>,
+    limit: Option<u16>,
+    (surface, figure, unit): (Color, Color, Color),
+) -> Element {
+    rect()
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(8.0)
+        .child(
+            rect()
+                .width(Size::px(SPEED_SIZE))
+                .height(Size::px(SPEED_SIZE))
+                .corner_radius(SPEED_SIZE / 2.0)
+                .background(surface)
+                .shadow((0.0f32, 1.0f32, 6.0f32, 0.0f32, Color::from_argb(70, 0, 0, 0)))
+                .center()
+                .child(
+                    label()
+                        .text(kmh.map_or("–".to_string(), |kmh| kmh.to_string()))
+                        .font_size(text_size(20.0))
+                        .font_weight(FontWeight::BOLD)
+                        .color(figure),
+                )
+                .child(
+                    label()
+                        .text("km/h")
+                        .font_size(text_size(10.0))
+                        .color(unit),
+                ),
+        )
+        .maybe_child(limit.map(|limit| {
+            // A French limit sign: red ring, black figure on white.
+            rect()
+                .width(Size::px(LIMIT_SIZE))
+                .height(Size::px(LIMIT_SIZE))
+                .corner_radius(LIMIT_SIZE / 2.0)
+                .background(Color::WHITE)
+                .border(
+                    Border::new()
+                        .fill(OVER_LIMIT)
+                        .width(5.0)
+                        .alignment(BorderAlignment::Inner),
+                )
+                .shadow((0.0f32, 1.0f32, 6.0f32, 0.0f32, Color::from_argb(70, 0, 0, 0)))
+                .center()
+                .child(
+                    label()
+                        .text(limit.to_string())
+                        .font_size(text_size(17.0))
+                        .font_weight(FontWeight::BOLD)
+                        .color(SIGN_TEXT),
+                )
+                .into_element()
+        }))
+        .into_element()
 }
 
 const SPEED_SIZE: f32 = 58.0;
@@ -1238,14 +1352,24 @@ impl Component for AlongPanel {
                 .into_element()
         });
 
-        rect()
-            .position(
-                Position::new_absolute()
-                    .bottom(BOTTOM_BAR_CLEARANCE + screen.insets.bottom)
-                    .left(8.),
+        // Typing a stop's name: just above the keyboard (which covers the bottom bar), and no
+        // taller than the room left under the banner.
+        let keyboard = screen.insets.keyboard;
+        let (bottom, max_height) = if keyboard > 0.0 {
+            (
+                keyboard + 8.0,
+                screen.window_less(keyboard + 8.0 + screen.insets.top + BANNER_CLEARANCE),
             )
+        } else {
+            (
+                BOTTOM_BAR_CLEARANCE + screen.insets.bottom,
+                Size::window_percent(52.),
+            )
+        };
+        rect()
+            .position(Position::new_absolute().bottom(bottom).left(8.))
             .width(screen.window_less(16.0))
-            .max_height(Size::window_percent(52.))
+            .max_height(max_height)
             .layer(Layer::OverlayLevel(2))
             .padding(12.0f32)
             .corner_radius(16.0f32)
@@ -1258,6 +1382,7 @@ impl Component for AlongPanel {
             .child(AlongList {
                 kind,
                 fuel,
+                keyboard_up: keyboard > 0.0,
                 query: query.read().trim().to_string(),
                 route: trip.route.clone(),
                 along: (along / 500.0).floor() * 500.0,
@@ -1312,6 +1437,8 @@ enum AlongLoad {
 struct AlongList {
     kind: AlongKind,
     fuel: Fuel,
+    /// The keyboard is up: the list gets the little room left.
+    keyboard_up: bool,
     /// [`AlongKind::Place`]: what's searched for.
     query: String,
     route: Rc<Route>,
@@ -1422,7 +1549,7 @@ impl Component for AlongList {
         ScrollView::new()
             .width(Size::fill())
             .height(Size::auto())
-            .max_height(Size::window_percent(34.))
+            .max_height(Size::window_percent(if self.keyboard_up { 18. } else { 34. }))
             .margin((8.0f32, 0.0f32, 0.0f32, 0.0f32))
             .direction(Direction::vertical())
             .children(body)

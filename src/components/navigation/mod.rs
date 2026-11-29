@@ -6,6 +6,7 @@
 //! the location readings while it runs: progress, re-routing, the map, the banner.
 
 pub mod along;
+pub mod cameras;
 pub mod elevation;
 pub(crate) mod geo;
 pub mod maneuvers;
@@ -37,6 +38,7 @@ use crate::{
 };
 
 use self::{
+    cameras::with_danger_zones,
     geo::{bearing, point_at},
     maneuvers::{ManeuverKind, instruction_text},
     route::{Profile, Route, RouteOptions, Waypoints, fetch_route, with_speed_limits},
@@ -80,6 +82,8 @@ const APPROACH_FROM_M: f64 = 350.0;
 /// …to [`APPROACH_ZOOM`] by this far, so the junction's shape shows.
 const APPROACH_NEAR_M: f64 = 120.0;
 const APPROACH_ZOOM: f32 = 17.5;
+/// …and stays there until this far past the turn (a roundabout: past its exit).
+const HOLD_AFTER_M: f64 = 40.0;
 /// Faster than this (m/s) is on the move, for closing the route overview (see
 /// [`Session::overview`]): above a walking pace driving or riding, above standing on foot.
 fn moving(profile: Profile, speed_mps: Option<f64>) -> bool {
@@ -91,6 +95,8 @@ fn moving(profile: Profile, speed_mps: Option<f64>) -> bool {
 }
 /// A chime over the speed limit, at most this often.
 const CHIME_EVERY_S: f64 = 30.0;
+/// Over the limit in a speed camera danger zone, a chime this often.
+const ZONE_CHIME_EVERY_S: f64 = 10.0;
 /// Over the limit by more than this (km/h) is speeding: speedometers read high, GPS a bit
 /// either way.
 pub const SPEEDING_MARGIN_KMH: u32 = 3;
@@ -102,6 +108,26 @@ const RECKON_EVERY: Duration = Duration::from_millis(50);
 /// Moved on for at most this long after a fix: past it, the fixes have stopped coming (a tunnel,
 /// lost signal) and the banner's distances, only updated by fixes, would fall behind the arrow.
 const RECKON_MAX_S: f64 = 3.0;
+/// Driving or riding with no usable fix for longer (a tunnel, a deep cutting), the traveller is
+/// carried on along the route at their last speed for up to this long, the instructions
+/// following (see [`NavigationController::reckon`]).
+const OUTAGE_MAX_S: f64 = 180.0;
+/// During such an outage, the banner and progress are brought up to the carried position this
+/// often.
+const OUTAGE_STEP_S: f64 = 1.0;
+/// A fix less accurate than this (metres) is no fix at all: underground, phones keep sending
+/// wild ones, which put the car off its route and re-routed it — the wrong way.
+fn poor_fix(profile: Profile, accuracy_m: Option<f32>) -> bool {
+    let limit = match profile {
+        Profile::Walk => return false,
+        Profile::Bike => 30.0,
+        Profile::Car => 40.0,
+    };
+    accuracy_m.is_some_and(|accuracy| accuracy > limit)
+}
+/// After an outage, the first fixes can't re-route for this long: they settle at a tunnel's
+/// mouth.
+const OUTAGE_GRACE_S: f64 = 8.0;
 /// Slower than this (m/s) is standing: GPS speed jitters around zero at a standstill, which
 /// would creep the arrow on and pull it back at each fix.
 const RECKON_MIN_SPEED: f64 = 0.5;
@@ -159,6 +185,13 @@ pub struct Session {
     pub stops_passed: usize,
     /// The latest fix, `(lat, lon)`: where a re-route asked for by hand starts.
     pub position: Option<(f64, f64)>,
+    /// No usable fix for a while (see [`OUTAGE_MAX_S`]): the position is carried on along the
+    /// route, and the banner says so.
+    pub gps_lost: bool,
+    /// The first fixes after an outage can't re-route until then (see [`OUTAGE_GRACE_S`]).
+    pub grace_until: Option<f64>,
+    /// The speed camera danger zone the car is in, by index in the route's (see `cameras`).
+    pub zone: Option<usize>,
 }
 
 impl Session {
@@ -170,7 +203,12 @@ impl Session {
             Some(update)
                 if self.route.profile == Profile::Car && update.status == Status::OnRoute =>
             {
-                self.route.speed_limit_at(update.along_m)
+                // In a danger zone, the cameras' limit when the road's isn't known.
+                self.route.speed_limit_at(update.along_m).or_else(|| {
+                    self.zone
+                        .and_then(|index| self.route.danger_zones.get(index))
+                        .and_then(|zone| zone.limit_kmh)
+                })
             }
             _ => None,
         };
@@ -232,12 +270,16 @@ struct Reckoning {
     shown: f64,
     accuracy_m: Option<f32>,
     insets: mobile::Insets,
+    /// When progress was last brought up to the carried position during an outage.
+    outage_step: f64,
 }
 
 impl Reckoning {
     /// Metres along the route to show at `now`.
     fn along_at(&self, now: f64) -> f64 {
-        let elapsed = (now - self.at).clamp(0.0, RECKON_MAX_S);
+        // Driving or riding, carried on through an outage; on foot, only between fixes.
+        let cap = if self.route.profile == Profile::Walk { RECKON_MAX_S } else { OUTAGE_MAX_S };
+        let elapsed = (now - self.at).clamp(0.0, cap);
         let left = (1.0 - elapsed / CORRECTION_S).max(0.0);
         let total = *self.route.along.last().unwrap_or(&0.0);
         (self.along + self.speed_mps * elapsed + self.correction * left)
@@ -392,6 +434,9 @@ impl NavigationController {
             stops,
             stops_passed: 0,
             position: None,
+            gps_lost: false,
+            grace_until: None,
+            zone: None,
         }));
         if let Some(session) = self.session.peek().as_ref() {
             set_guidance(Some(&session.notification(0)));
@@ -476,6 +521,15 @@ impl NavigationController {
             let Some(walk) = guard.as_mut().filter(|walk| !walk.arrived) else {
                 return;
             };
+            // A wild fix (underground) is none: the position keeps being carried on.
+            if walk.update.is_some() && poor_fix(walk.route.profile, fix.accuracy_m) {
+                return;
+            }
+            // The signal's back: its first fixes settle before they can re-route.
+            if walk.gps_lost {
+                walk.gps_lost = false;
+                walk.grace_until = Some(now + OUTAGE_GRACE_S);
+            }
             let course = fix
                 .bearing
                 .zip(fix.speed_mps)
@@ -516,12 +570,25 @@ impl NavigationController {
                 walk.notified = Some(shown);
                 set_guidance(Some(&walk.notification(update.maneuver)));
             }
-            // Speeding: a chime going over the limit, again while staying over, now and then.
+            // A speed camera danger zone: announced once on entering it.
+            let zone = (update.status == Status::OnRoute)
+                .then(|| {
+                    walk.route.danger_zones.iter().position(|zone| {
+                        (zone.start_m..zone.end_m).contains(&update.along_m)
+                    })
+                })
+                .flatten();
+            if zone.is_some() && zone != walk.zone {
+                chime();
+                haptic(Haptic::Select);
+                walk.chimed_at = Some(now);
+            }
+            walk.zone = zone;
+            // Speeding: a chime going over the limit, again while staying over, now and then —
+            // more often in a danger zone.
             let (_, _, over) = walk.speed_status();
-            if over
-                && (!walk.speeding
-                    || walk.chimed_at.is_none_or(|at| now - at >= CHIME_EVERY_S))
-            {
+            let every = if zone.is_some() { ZONE_CHIME_EVERY_S } else { CHIME_EVERY_S };
+            if over && (!walk.speeding || walk.chimed_at.is_none_or(|at| now - at >= every)) {
                 chime();
                 walk.chimed_at = Some(now);
             }
@@ -629,7 +696,16 @@ impl NavigationController {
                         Profile::Walk | Profile::Bike => zoom,
                         Profile::Car => {
                             let next = route.maneuvers.get(update.maneuver);
-                            drive_zoom(update.speed_mps, update.to_next_m, next, zoom)
+                            // Still at the turn just taken: still zoomed in for it.
+                            let held = update
+                                .maneuver
+                                .checked_sub(1)
+                                .and_then(|index| route.maneuvers.get(index))
+                                .is_some_and(|taken| {
+                                    turning(taken)
+                                        && update.along_m < route.done_at(taken) + HOLD_AFTER_M
+                                });
+                            drive_zoom(update.speed_mps, update.to_next_m, next, held, zoom)
                         }
                     };
                     let heading_up = route.profile != Profile::Walk;
@@ -655,7 +731,8 @@ impl NavigationController {
                     }
                 }
             }
-            update.status == Status::OffRoute
+            let settling = walk.grace_until.is_some_and(|until| now < until);
+            update.status == Status::OffRoute && !settling
         };
         if off_route {
             self.request_reroute((fix.lat, fix.lon), now);
@@ -666,6 +743,34 @@ impl NavigationController {
     /// start with it, and the map while following — at the zoom and turn the fixes and sensors
     /// set. Only touches the session to read it, so nothing re-renders for it.
     fn reckon(&mut self, now: f64) {
+        // No usable fix for a while: progress (the banner's distances, the next instruction,
+        // what's left) follows the carried position instead, now and then.
+        let outage = {
+            let mut reckoning = self.reckoning.borrow_mut();
+            reckoning.as_mut().and_then(|reckoning| {
+                let lost = now - reckoning.at > RECKON_MAX_S
+                    && reckoning.route.profile != Profile::Walk
+                    && reckoning.speed_mps > 0.0;
+                (lost && now - reckoning.outage_step >= OUTAGE_STEP_S).then(|| {
+                    reckoning.outage_step = now;
+                    (reckoning.route.clone(), reckoning.along_at(now))
+                })
+            })
+        };
+        if let Some((route, carried)) = outage {
+            let mut guard = self.session.write();
+            if let Some(trip) = guard
+                .as_mut()
+                .filter(|trip| !trip.arrived && Rc::ptr_eq(&trip.route, &route))
+            {
+                trip.gps_lost = true;
+                let (lon, lat) = point_at(&route.points, &route.along, carried);
+                let update = trip.progress.update(&route, (lon, lat), now);
+                if update.status != Status::OffRoute {
+                    trip.update = Some(update);
+                }
+            }
+        }
         let Some((route, along, accuracy_m, insets)) = ({
             let mut reckoning = self.reckoning.borrow_mut();
             reckoning.as_mut().and_then(|reckoning| {
@@ -935,6 +1040,7 @@ fn start_reckoning(
         shown,
         accuracy_m,
         insets,
+        outage_step: now,
     });
     wake.notify_one();
     shown
@@ -960,7 +1066,7 @@ async fn reroute_task(
             .collect();
         let waypoints = Waypoints::new(from, &stops, (destination.lat, destination.lon));
         let result = match fetch_route(profile, waypoints, options).await {
-            Ok(route) => Ok(with_speed_limits(route).await),
+            Ok(route) => Ok(with_danger_zones(with_speed_limits(route).await).await),
             Err(err) => Err(err),
         };
         let mut current = session.write();
@@ -985,6 +1091,7 @@ async fn reroute_task(
                 walk.route = Rc::new(route);
                 walk.progress = Progress::default();
                 walk.update = None;
+                walk.zone = None;
                 // The new route only has the stops still ahead.
                 walk.stops_passed = 0;
             }
@@ -1001,23 +1108,16 @@ fn drive_zoom(
     speed_mps: f64,
     to_next_m: f64,
     next: Option<&maneuvers::Maneuver>,
+    held: bool,
     zoom: f32,
 ) -> f32 {
     let fast = ((speed_mps - DRIVE_SLOW_MPS) / (DRIVE_FAST_MPS - DRIVE_SLOW_MPS)).clamp(0.0, 1.0)
         as f32;
     let by_speed = DRIVE_ZOOM_SLOW + (DRIVE_ZOOM_FAST - DRIVE_ZOOM_SLOW) * fast;
-    let turning = next.is_some_and(|maneuver| {
-        !matches!(
-            maneuver.kind,
-            ManeuverKind::Depart
-                | ManeuverKind::Arrive
-                | ManeuverKind::Continue
-                | ManeuverKind::KeepLeft
-                | ManeuverKind::KeepRight
-                | ManeuverKind::Merge
-        )
-    });
-    let target = if turning && to_next_m < APPROACH_FROM_M {
+    let turning = next.is_some_and(turning);
+    let target = if held {
+        by_speed.max(APPROACH_ZOOM)
+    } else if turning && to_next_m < APPROACH_FROM_M {
         let near = ((APPROACH_FROM_M - to_next_m) / (APPROACH_FROM_M - APPROACH_NEAR_M))
             .clamp(0.0, 1.0) as f32;
         by_speed.max(by_speed + (APPROACH_ZOOM - by_speed) * near)
@@ -1029,6 +1129,21 @@ fn drive_zoom(
     } else {
         zoom
     }
+}
+
+/// Whether `maneuver` is a real turn, which the map zooms in for — not keeping to a lane,
+/// merging, going straight on.
+fn turning(maneuver: &maneuvers::Maneuver) -> bool {
+    !matches!(
+        maneuver.kind,
+        ManeuverKind::Depart
+            | ManeuverKind::Arrive
+            | ManeuverKind::Continue
+            | ManeuverKind::KeepLeft
+            | ManeuverKind::KeepRight
+            | ManeuverKind::Merge
+            | ManeuverKind::Waypoint
+    )
 }
 
 /// The speed the desktop simulation travels a `profile` route at, metres per second.
@@ -1060,19 +1175,22 @@ fn stretch(route: &Route, from: f64, to: f64) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Fetches the speed limits of each route sent (a trip just started), and puts them on the
-/// trip's route if it's still that one.
+/// Fetches the speed limits and speed camera danger zones of each route sent (a trip just
+/// started), and puts them on the trip's route if it's still that one.
 async fn limits_task(
     mut requests: mpsc::UnboundedReceiver<Rc<Route>>,
     mut session: State<Option<Session>>,
     reckoning: Rc<RefCell<Option<Reckoning>>>,
 ) {
     while let Some(route) = requests.recv().await {
-        if route.profile != Profile::Car || !route.speed_limits.is_empty() {
+        if route.profile != Profile::Car {
             continue;
         }
-        let with_limits = with_speed_limits((*route).clone()).await;
-        if with_limits.speed_limits.is_empty() {
+        // Zones after limits: a zone's length goes by the road's limit where the list has none.
+        let with_limits = with_danger_zones(with_speed_limits((*route).clone()).await).await;
+        if with_limits.speed_limits.len() == route.speed_limits.len()
+            && with_limits.danger_zones.len() == route.danger_zones.len()
+        {
             continue;
         }
         let mut current = session.write();
@@ -1103,13 +1221,26 @@ fn draw_remaining(map: &mut MapController, route: &Route, along: f64, next: Opti
         6.0,
         false,
     )];
+    // Speed camera danger zones still ahead, over the route (never the cameras' own points).
+    for zone in route.danger_zones.iter().filter(|zone| zone.end_m > along) {
+        let from = zone.start_m.max(along);
+        if zone.end_m - from > 1.0 {
+            paths.push(OverlayPath::from_lonlat(
+                &stretch(route, from, zone.end_m),
+                DANGER_ZONE_COLOR,
+                6.0,
+                false,
+            ));
+        }
+    }
     if let Some(maneuver) = next.and_then(|index| route.maneuvers.get(index))
         && !matches!(maneuver.kind, ManeuverKind::Depart | ManeuverKind::Arrive)
     {
         let at = route.along_at(maneuver);
         let (before, after) = arrow_span(route.profile);
         let from = (at - before).max(along);
-        let to = (at + after).min(total);
+        // A roundabout's arrow goes the whole way round, out of its exit.
+        let to = (route.done_at(maneuver) + after).min(total);
         if to - from > 1.0 {
             paths.push(
                 OverlayPath::from_lonlat(&stretch(route, from, to), ARROW_CASING, 7.0, false)
@@ -1122,6 +1253,9 @@ fn draw_remaining(map: &mut MapController, route: &Route, along: f64, next: Opti
         stops: Vec::new(),
     }));
 }
+
+/// Speed camera danger zones over the route: amber.
+pub const DANGER_ZONE_COLOR: Color = Color::from_rgb(245, 166, 35);
 
 /// The turn arrow's outline: a deeper blue than the route under it.
 const ARROW_CASING: Color = Color::from_rgb(13, 71, 161);

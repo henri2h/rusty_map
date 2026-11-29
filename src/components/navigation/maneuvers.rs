@@ -52,6 +52,9 @@ pub enum ManeuverKind {
     Merge,
     /// At a stop on the way (`Maneuver::street` names it): the trip goes on from there.
     Waypoint,
+    /// Leaving a roundabout, as routers report it: never an instruction of its own — it marks
+    /// the [`ManeuverKind::Roundabout`]'s exit (see [`Maneuver::exit_at`]).
+    RoundaboutExit,
     Arrive,
 }
 
@@ -161,6 +164,13 @@ pub struct Maneuver {
     pub towards: Option<String>,
     /// For an exit off a motorway: its number, as signed.
     pub exit_number: Option<String>,
+    /// For a roundabout: the point (index in the route's points) where it's left, and the
+    /// turn that makes, degrees (positive right, ±180 back the way it came) — for its icon and
+    /// for keeping the map zoomed in until it's left.
+    pub exit_at: Option<usize>,
+    pub exit_angle: Option<f64>,
+    /// The numbers of the road it leads onto ("A6b", "E15"), as on the signs (driving).
+    pub roads: Vec<String>,
 }
 
 /// A step with its instruction already known, as IGN's router gives them: the instruction
@@ -174,6 +184,8 @@ pub struct GivenStep {
     pub lanes: Vec<Lane>,
     pub towards: Option<String>,
     pub exit_number: Option<String>,
+    /// See [`Maneuver::roads`].
+    pub roads: Vec<String>,
     /// `(lon, lat)` path.
     pub points: Vec<(f64, f64)>,
 }
@@ -187,6 +199,7 @@ pub fn kind_from_instruction(kind: &str, modifier: Option<&str>) -> ManeuverKind
         "depart" => return ManeuverKind::Depart,
         "arrive" => return ManeuverKind::Arrive,
         "roundabout" | "rotary" | "roundabout turn" => return ManeuverKind::Roundabout,
+        "exit roundabout" | "exit rotary" => return ManeuverKind::RoundaboutExit,
         "fork" if left => return ManeuverKind::KeepLeft,
         "fork" if modifier.is_some_and(|modifier| modifier.contains("right")) => {
             return ManeuverKind::KeepRight;
@@ -240,6 +253,22 @@ pub fn assemble(steps: &[GivenStep]) -> (Vec<(f64, f64)>, Vec<Maneuver>) {
         if redundant || step.kind == ManeuverKind::Arrive {
             continue;
         }
+        // Leaving a roundabout: where its instruction ends, and the road it leads onto.
+        if step.kind == ManeuverKind::RoundaboutExit {
+            if let Some(roundabout) = maneuvers
+                .last_mut()
+                .filter(|last| last.kind == ManeuverKind::Roundabout)
+            {
+                roundabout.exit_at = Some(start.min(points.len().saturating_sub(1)));
+                if step.street.is_some() {
+                    roundabout.street = step.street.clone();
+                }
+                if !step.roads.is_empty() {
+                    roundabout.roads = step.roads.clone();
+                }
+            }
+            continue;
+        }
         maneuvers.push(Maneuver {
             kind: step.kind,
             // A bend along the street already walked isn't "onto" it.
@@ -255,12 +284,25 @@ pub fn assemble(steps: &[GivenStep]) -> (Vec<(f64, f64)>, Vec<Maneuver>) {
             lanes: step.lanes.clone(),
             towards: step.towards.clone(),
             exit_number: step.exit_number.clone(),
+            exit_at: None,
+            exit_angle: None,
+            roads: step.roads.clone(),
         });
     }
     if points.len() < 2 {
         return (points, Vec::new());
     }
     let along = cumulative(&points);
+    // Each roundabout's turn: the way in against the way out.
+    for roundabout in maneuvers.iter_mut().filter(|m| m.kind == ManeuverKind::Roundabout) {
+        let Some(exit_at) = roundabout.exit_at else {
+            continue;
+        };
+        let (entry, exit) = (along[roundabout.at.min(along.len() - 1)], along[exit_at.min(along.len() - 1)]);
+        let way_in = bearing(point_at(&points, &along, entry - HEADING_SPAN_M), point_at(&points, &along, entry));
+        let way_out = bearing(point_at(&points, &along, exit), point_at(&points, &along, exit + HEADING_SPAN_M));
+        roundabout.exit_angle = Some(turn_angle(way_in, way_out));
+    }
     match maneuvers.first_mut() {
         Some(first) if first.kind == ManeuverKind::Depart => first.at = 0,
         _ => maneuvers.insert(0, maneuver(ManeuverKind::Depart, None, 0)),
@@ -322,6 +364,9 @@ pub fn build(steps: &[RawStep]) -> (Vec<(f64, f64)>, Vec<Maneuver>) {
         lanes: Vec::new(),
         towards: None,
         exit_number: None,
+        exit_at: None,
+        exit_angle: None,
+        roads: Vec::new(),
     }];
     let mut street = steps
         .first()
@@ -397,6 +442,9 @@ fn maneuver(kind: ManeuverKind, street: Option<String>, at: usize) -> Maneuver {
         lanes: Vec::new(),
         towards: None,
         exit_number: None,
+        exit_at: None,
+        exit_angle: None,
+        roads: Vec::new(),
     }
 }
 
@@ -446,6 +494,7 @@ pub fn instruction_text(maneuver: &Maneuver, destination: &str) -> String {
             }
         }
         ManeuverKind::Merge => onto("Merge"),
+        ManeuverKind::RoundaboutExit => onto("Leave the roundabout"),
         ManeuverKind::Waypoint => match &maneuver.street {
             Some(stop) => format!("Arrive at {stop}"),
             None => "Arrive at your stop".to_string(),
@@ -492,6 +541,43 @@ pub fn lane_icon(direction: LaneDirection) -> Bytes {
     }
 }
 
+/// `maneuver`'s icon: for a roundabout whose exit is known, one drawn for that exit (see
+/// [`roundabout_icon`]); else its kind's.
+pub fn icon_for(maneuver: &Maneuver) -> Bytes {
+    match (maneuver.kind, maneuver.exit_angle) {
+        (ManeuverKind::Roundabout, Some(angle)) => roundabout_icon(angle),
+        (kind, _) => maneuver_icon(kind),
+    }
+}
+
+/// A roundabout seen from above, entered from the bottom and driven round anticlockwise (as on
+/// the right of the road): the way round drawn thick, out at `angle` degrees off the way in
+/// (positive right) with an arrow — at a glance, which way out. Same style as the Lucide icons
+/// (24 px, stroked in `currentColor`).
+pub fn roundabout_icon(angle: f64) -> Bytes {
+    let (cx, cy, ring, reach) = (12.0, 11.0, 4.0, 10.5);
+    // Screen angle of the exit, clockwise from up; the way in is straight up from the bottom.
+    let exit = angle.clamp(-179.0, 179.0);
+    let at = |degrees: f64, radius: f64| {
+        let radians = degrees.to_radians();
+        (cx + radius * radians.sin(), cy - radius * radians.cos())
+    };
+    let (sx, sy) = at(180.0, ring);
+    let (ex, ey) = at(exit, ring);
+    let (ox, oy) = at(exit, reach);
+    // Anticlockwise on screen from the bottom: up the right side first. The span covered is
+    // 180° − exit: past half the ring for an exit on the left.
+    let span = 180.0 - exit;
+    let large = u8::from(span > 180.0);
+    // The arrow's head at the outer end, along the way out.
+    let back = |side: f64| at(exit + side, reach - 2.6);
+    let ((lx, ly), (rx, ry)) = (back(-11.0), back(11.0));
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="{cx}" cy="{cy}" r="{ring}" stroke-width="1" stroke-opacity="0.5"/><path d="M12 23 L{sx:.2} {sy:.2} A{ring} {ring} 0 {large} 0 {ex:.2} {ey:.2} L{ox:.2} {oy:.2}" stroke-width="2.4"/><path d="M{lx:.2} {ly:.2} L{ox:.2} {oy:.2} L{rx:.2} {ry:.2}" stroke-width="2.4"/></svg>"#
+    );
+    Bytes::from(svg)
+}
+
 pub fn maneuver_icon(kind: ManeuverKind) -> Bytes {
     match kind {
         ManeuverKind::Depart => lucide::navigation(),
@@ -511,6 +597,7 @@ pub fn maneuver_icon(kind: ManeuverKind) -> Bytes {
         }
         ManeuverKind::Merge => lucide::merge(),
         ManeuverKind::Waypoint => lucide::map_pin(),
+        ManeuverKind::RoundaboutExit => lucide::rotate_ccw(),
         ManeuverKind::Arrive => lucide::flag(),
     }
 }

@@ -17,6 +17,7 @@ use serde::Deserialize;
 use map_component::util::tiles::FetchError;
 
 use super::{
+    cameras::DangerZone,
     geo::cumulative,
     maneuvers::{
         GivenStep, Lane, LaneDirection, Maneuver, ManeuverKind, RawStep, assemble, build,
@@ -96,6 +97,9 @@ pub struct Route {
     /// Posted speed limits along the route (driving, from OpenStreetMap): from each entry's
     /// metres along it to the next's, km/h, `None` where unknown. Empty when not fetched.
     pub speed_limits: Vec<(f64, Option<u16>)>,
+    /// Speed camera danger zones along the route (driving), in order. Empty when not fetched
+    /// (see `cameras::with_danger_zones`).
+    pub danger_zones: Vec<DangerZone>,
     /// Valhalla's encoded polyline of the route, for fetching its speed limits later (see
     /// [`with_speed_limits`]).
     pub geometry: Option<String>,
@@ -177,6 +181,15 @@ impl Route {
     /// Metres along the path at `maneuver`.
     pub fn along_at(&self, maneuver: &Maneuver) -> f64 {
         self.along[maneuver.at.min(self.along.len() - 1)]
+    }
+
+    /// Metres along the path where `maneuver` is done with: a roundabout's exit (see
+    /// `Maneuver::exit_at`), else where it is.
+    pub fn done_at(&self, maneuver: &Maneuver) -> f64 {
+        match maneuver.exit_at {
+            Some(exit) => self.along[exit.min(self.along.len() - 1)],
+            None => self.along_at(maneuver),
+        }
     }
 
     /// The road being travelled `along` metres along the route: the last one an instruction up
@@ -291,6 +304,11 @@ fn join_routes(legs: Vec<Route>, stop_names: &[String]) -> Option<Route> {
                 .into_iter()
                 .map(|(start, limit)| (start + distance_before, limit)),
         );
+        joined.danger_zones.extend(leg.danger_zones.into_iter().map(|zone| DangerZone {
+            start_m: zone.start_m + distance_before,
+            end_m: zone.end_m + distance_before,
+            ..zone
+        }));
         joined.distance_m += leg.distance_m;
         joined.duration_s += leg.duration_s;
         joined.geometry = None;
@@ -464,6 +482,11 @@ fn parse_ign(json: IgnRouteJson, profile: Profile) -> Option<Route> {
                 lanes: Vec::new(),
                 towards: None,
                 exit_number: None,
+                roads: (profile == Profile::Car)
+                    .then(|| road_number(&name.cpx_numero))
+                    .flatten()
+                    .into_iter()
+                    .collect(),
                 points: step.geometry.coordinates,
             }
         })
@@ -487,6 +510,7 @@ fn parse_ign(json: IgnRouteJson, profile: Profile) -> Option<Route> {
         maneuvers,
         source: RouteSource::Ign,
         speed_limits: Vec::new(),
+        danger_zones: Vec::new(),
         geometry: None,
     })
 }
@@ -783,6 +807,11 @@ fn parse_valhalla_route(route: OsrmRouteJson, stop_names: &[String]) -> Option<R
                     .and_then(|exits| exits.split(';').next())
                     .map(|exit| exit.trim().to_string())
                     .filter(|exit| !exit.is_empty()),
+                roads: step
+                    .reference
+                    .as_deref()
+                    .map(|refs| refs.split(';').filter_map(road_number).collect())
+                    .unwrap_or_default(),
                 points: decode_polyline(&step.geometry, 6),
             }
         })
@@ -806,6 +835,7 @@ fn parse_valhalla_route(route: OsrmRouteJson, stop_names: &[String]) -> Option<R
         maneuvers,
         source: RouteSource::Valhalla,
         speed_limits: Vec::new(),
+        danger_zones: Vec::new(),
         geometry,
     })
 }
@@ -914,6 +944,7 @@ fn parse(response: PlanJson, profile: Profile) -> Option<Route> {
         maneuvers,
         source: RouteSource::Transitous,
         speed_limits: Vec::new(),
+        danger_zones: Vec::new(),
         geometry: None,
     })
 }

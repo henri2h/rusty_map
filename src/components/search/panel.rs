@@ -542,7 +542,10 @@ impl Component for SearchPanel {
         // search runs (Enter, a chip) the box lets go of the keyboard and the sheet drops back
         // to half height (see `use_sheet_at_half_after_typing`), uncovering the results' pins on
         // the map above it; from there it moves between the detents like the drawer.
-        let sheet_detent = if typing {
+        // Typing a start, stop or destination in the planner too: the keyboard takes the
+        // lower half, and the suggestions open under the field.
+        let planning_typed = planner_open && screen.compact && transit.editing.read().is_some();
+        let sheet_detent = if typing || planning_typed {
             Detent::Full
         } else {
             sheet_state.detent()
@@ -1095,7 +1098,7 @@ fn result_row(
                         .height(Size::px(RESULT_DISC))
                         .corner_radius(RESULT_DISC / 2.0)
                         .center()
-                        .background(theme::accent_tint())
+                        .background(theme::icon_disc())
                         .child(kind_icon),
                 )
                 .child(
@@ -1148,6 +1151,116 @@ fn address_of(result: &SearchResult) -> String {
         .map(|rest| rest.trim_start_matches([',', ' ']))
         .unwrap_or(line)
         .to_string()
+}
+
+/// The main search box's search, for other boxes (the planner's): a category's name
+/// ("boulangerie") lists that kind of place in view; else addresses and places by name (Photon,
+/// IGN's geocoder when Photon fails or finds nothing) — all nearest to `origin` (`(lat, lon)`)
+/// first.
+pub(crate) async fn find_places(
+    text: String,
+    map: &MapController,
+    origin: (f64, f64),
+) -> Result<Vec<SearchResult>, map_component::util::tiles::FetchError> {
+    let bias = Some((origin.1, origin.0));
+    let mut found = match category_for(&text) {
+        Some(category) => {
+            let (bounds, center) = visible_area(map);
+            search::search_category(category.tags, bounds, center).await?
+        }
+        None => match search::search_address(text.clone(), bias).await {
+            Ok(list) if !list.is_empty() => list,
+            photon => {
+                let ign = search::search_ign(text, bias).await;
+                match (photon, ign) {
+                    (_, Ok(list)) if !list.is_empty() => list,
+                    (Ok(list), _) => list,
+                    (Err(err), _) => return Err(err),
+                }
+            }
+        },
+    };
+    found.sort_by(|a, b| {
+        let distance = |result: &SearchResult| {
+            search::distance_m(origin.0, origin.1, result.lat, result.lon)
+        };
+        distance(a).total_cmp(&distance(b))
+    });
+    Ok(found)
+}
+
+/// A search result as the main search lists it — its kind's icon on a tinted disc, its name,
+/// kind and distance from `origin`, its address — for other lists (the planner's
+/// suggestions). `on_press` picks it.
+pub(crate) fn place_row(
+    result: &SearchResult,
+    (origin_lat, origin_lon): (f64, f64),
+    sprites: Option<&SpriteSheet>,
+    mut on_press: impl FnMut() + 'static,
+) -> Element {
+    let title = result.title().to_string();
+    let address = address_of(result);
+    let facts = [
+        humanize(&result.category),
+        search::format_distance(search::distance_m(origin_lat, origin_lon, result.lat, result.lon)),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let kind_icon = poi_icon(sprites, &result.category, Some(&result.osm_key), ICON_SIZE, ACCENT);
+    rect()
+        .horizontal()
+        .content(Content::flex())
+        .width(Size::fill())
+        .cross_align(Alignment::Center)
+        .spacing(12.0)
+        .padding((tap_padding(7.0), 8.0))
+        .cursor(CursorIcon::Pointer)
+        .on_press(move |_: Event<PressEventData>| on_press())
+        .child(
+            rect()
+                .width(Size::px(RESULT_DISC))
+                .height(Size::px(RESULT_DISC))
+                .corner_radius(RESULT_DISC / 2.0)
+                .center()
+                .background(theme::icon_disc())
+                .child(kind_icon),
+        )
+        .child(
+            rect()
+                .vertical()
+                .width(Size::flex(1.0))
+                .spacing(1.0)
+                .child(
+                    label()
+                        .text(title)
+                        .font_size(text_size(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .color(theme::text())
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis),
+                )
+                .maybe_child((!facts.is_empty()).then(|| {
+                    label()
+                        .text(facts)
+                        .font_size(text_size(12.0))
+                        .color(theme::text_muted())
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .into_element()
+                }))
+                .maybe_child((!address.is_empty()).then(|| {
+                    label()
+                        .text(address)
+                        .font_size(text_size(12.0))
+                        .color(theme::text_faint())
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .into_element()
+                })),
+        )
+        .into_element()
 }
 
 /// Shows a search result: the map centred on it, its details in the drawer.

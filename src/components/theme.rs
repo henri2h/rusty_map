@@ -120,6 +120,12 @@ pub fn divider() -> Color {
 pub fn accent() -> Color {
     pick(Color::from_rgb(26, 115, 232), Color::from_rgb(138, 180, 248))
 }
+/// Behind a place's kind icon (dark glyphs): a tint by day, a mid grey by night, where a dark
+/// tint would swallow the glyph.
+pub fn icon_disc() -> Color {
+    pick(Color::from_rgb(232, 240, 254), Color::from_rgb(154, 160, 166))
+}
+
 /// Behind an accented icon or chosen item.
 pub fn accent_tint() -> Color {
     pick(Color::from_rgb(232, 240, 254), Color::from_rgb(40, 53, 74))

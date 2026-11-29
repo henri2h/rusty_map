@@ -222,7 +222,8 @@ impl Progress {
             .iter()
             .enumerate()
             .skip(1)
-            .find(|(_, maneuver)| route.along_at(maneuver) > along + tuning.advance_m)
+            // A roundabout stays the instruction until it's left, not just entered.
+            .find(|(_, maneuver)| route.done_at(maneuver) > along + tuning.advance_m)
             .map_or(route.maneuvers.len().saturating_sub(1), |(index, _)| index)
             .max(previous);
 

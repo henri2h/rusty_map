@@ -127,6 +127,12 @@ pub struct TransitController {
     pub to: State<Option<Endpoint>>,
     /// Stops on the way, in order (walking, cycling, driving); `None` for one still to fill.
     pub stops: State<Vec<Option<Endpoint>>>,
+    /// The field to take the keyboard when it next appears (just emptied with its ✕): it's
+    /// drawn anew then, keyed by what it holds.
+    pub focus_request: State<Option<Field>>,
+    /// The field being typed into, if any: on a phone the sheet rises to full height then, the
+    /// keyboard covering its lower half.
+    pub editing: State<Option<Field>>,
     /// The field a search or map pick fills.
     pub active_field: State<Field>,
     /// Waiting for a map tap to set the active field (crosshair cursor, banner over the map).
@@ -157,6 +163,8 @@ impl TransitController {
             from: use_state(|| None),
             to: use_state(|| None),
             stops: use_state(Vec::new),
+            focus_request: use_state(|| None),
+            editing: use_state(|| None),
             active_field: use_state(|| Field::From),
             picking: use_state(|| false),
             start_awaits_location: use_state(|| false),
@@ -256,6 +264,22 @@ impl TransitController {
         self.start_picking(Field::From);
     }
 
+    /// "Your location" picked for `field` before there's a fix: location on, and the start
+    /// filled once one comes (see [`Self::start_here`]) — other fields as the start, too.
+    pub fn await_location(&mut self, field: Field) {
+        crate::location::set_tracking(true);
+        if field != Field::From {
+            // Only the start waits for it; elsewhere it's taken now if it came meanwhile.
+            if let Some(fix) = crate::location::current_fix() {
+                self.set_endpoint(Endpoint::here(fix));
+            }
+            return;
+        }
+        self.from.set(None);
+        self.start_awaits_location.set(true);
+        self.endpoints_changed();
+    }
+
     /// The awaited fix (see [`Self::start_awaits_location`]) came: it's the start, unless the
     /// user chose one meanwhile.
     pub fn start_here(&mut self, fix: crate::location::Fix) {
@@ -295,6 +319,25 @@ impl TransitController {
         self.stops.set(Vec::new());
         self.endpoints_changed();
         self.map.set_route_overlay(None);
+    }
+
+    /// Empties `field` (the ✕ in it), making it the one typed into or picked for next.
+    pub fn clear_field(&mut self, field: Field) {
+        match field {
+            Field::From => {
+                self.start_awaits_location.set(false);
+                self.from.set(None);
+            }
+            Field::To => self.to.set(None),
+            Field::Stop(index) => {
+                if let Some(stop) = self.stops.write().get_mut(index) {
+                    *stop = None;
+                }
+            }
+        }
+        self.focus_request.set(Some(field));
+        self.active_field.set(field);
+        self.endpoints_changed();
     }
 
     /// A new, empty stop before the destination, its field active (searched for, or picked on

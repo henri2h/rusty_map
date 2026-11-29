@@ -93,7 +93,7 @@ pub fn is_back(key: &Key) -> bool {
 
 /// Sizes for fingers rather than a mouse pointer. A build-time switch (Android) rather than
 /// [`Screen::compact`]: a phone is touched whatever its width, a narrow desktop window isn't.
-pub const TOUCH: bool = cfg!(target_os = "android");
+pub const TOUCH: bool = cfg!(any(target_os = "android", feature = "touch-preview"));
 
 /// A font size, a little larger on touch screens, where text sits further from the eye and
 /// small labels double as tap targets.

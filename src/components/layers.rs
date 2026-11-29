@@ -78,8 +78,10 @@ impl Component for LayersButton {
         rect()
             .position(Position::new_absolute().top(top).right(12.))
             .layer(Layer::Overlay)
-            .padding((6.0f32, 12.0f32))
-            .corner_radius(16.0f32)
+            .width(Size::px(crate::pages::homepage::MAP_BUTTON))
+            .height(Size::px(crate::pages::homepage::MAP_BUTTON))
+            .corner_radius(crate::pages::homepage::MAP_BUTTON / 2.0)
+            .center()
             .background(theme::chip())
             .shadow((
                 0.0f32,
@@ -96,13 +98,13 @@ impl Component for LayersButton {
                 haptic(Haptic::Press);
                 open.toggle();
             })
+            .a11y_alt("Layers")
             .child(
                 SvgViewer::new(lucide::layers())
-                    .width(Size::px(16.))
-                    .height(Size::px(16.))
+                    .width(Size::px(crate::pages::homepage::MAP_ICON))
+                    .height(Size::px(crate::pages::homepage::MAP_ICON))
                     .color(foreground),
             )
-            .child(label().text("Layers").font_size(13.0).color(foreground))
     }
 }
 

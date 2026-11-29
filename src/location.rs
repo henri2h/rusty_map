@@ -126,7 +126,8 @@ pub fn simulating() -> bool {
 static SIMULATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Travels fake fixes along `points` (`(lon, lat)`) at `speed_mps`, one a second, a few metres
-/// off the line, with (when `detour`) one 60 m detour from 40% to 50% of the way (enough to go
+/// off the line — through a "tunnel" of wild fixes from 60% to 66% of the way — with (when
+/// `detour`) one 60 m detour from 40% to 50% of the way (enough to go
 /// off the route and re-route; a re-route's own simulation goes without, or it would never end). Between fixes, sensor headings 20 times a second, as from a phone mounted
 /// [`SIMULATED_MOUNT_DEG`] askew. Replaces any simulation already running. Only when
 /// [`simulating`].
@@ -159,11 +160,20 @@ pub fn simulate_route(points: Vec<(f64, f64)>, speed_mps: f64, detour: bool) {
             };
             let side = 3.0 * (second as f64 * 1.7).sin() + detour;
             let (east, north) = (side * heading.cos(), -side * heading.sin());
+            // A tunnel from 60% to 66% of the way: what phones send underground — wild fixes,
+            // well behind and heading back.
+            let in_tunnel = detour == 0.0 && (0.60..0.66).contains(&(walked / length));
+            let (lon, lat, accuracy, course) = if !in_tunnel {
+                (lon, lat, 6.0, heading.to_degrees() as f32)
+            } else {
+                let (back_lon, back_lat) = point_at(&points, &along, (walked - 120.0).max(0.0));
+                (back_lon, back_lat, 150.0, (heading.to_degrees() as f32 + 180.0) % 360.0)
+            };
             READING.send_replace(Reading::Fix(Fix {
                 lat: lat + north / metres_per_degree,
                 lon: lon + east / (metres_per_degree * lat.to_radians().cos()),
-                accuracy_m: Some(6.0),
-                bearing: Some(heading.to_degrees() as f32),
+                accuracy_m: Some(accuracy),
+                bearing: Some(course),
                 speed_mps: Some(speed_mps as f32),
             }));
             for step in 0..20 {
