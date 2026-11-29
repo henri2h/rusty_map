@@ -10,12 +10,14 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 
 /**
- * Guidance under way, as a foreground service: Android keeps location coming to the app with it
- * in the background or the screen off, and its notification shows the next instruction. Started,
- * updated (a new [EXTRA_TEXT]) and stopped by `MainActivity.setGuidance`.
+ * Guidance or trip recording under way, as a foreground service: Android keeps location coming to
+ * the app with it in the background or the screen off, and its notification says what's going on
+ * (guiding: the next instruction). Started, updated (a new [EXTRA_TITLE] / [EXTRA_TEXT]) and
+ * stopped by `MainActivity.updateService`.
  */
 class NavigationService : Service() {
     companion object {
+        const val EXTRA_TITLE = "title"
         const val EXTRA_TEXT = "text"
         private const val CHANNEL = "navigation"
         private const val NOTIFICATION_ID = 1
@@ -24,6 +26,7 @@ class NavigationService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Navigating"
         val text = intent?.getStringExtra(EXTRA_TEXT) ?: ""
         val manager = getSystemService(NotificationManager::class.java)
         if (manager.getNotificationChannel(CHANNEL) == null) {
@@ -43,7 +46,7 @@ class NavigationService : Service() {
         }
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_directions)
-            .setContentTitle("Navigating")
+            .setContentTitle(title)
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setCategory(Notification.CATEGORY_NAVIGATION)

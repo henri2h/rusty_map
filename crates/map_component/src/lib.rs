@@ -136,11 +136,11 @@ impl LayoutExt for MapComponent {
 impl ContainerSizeExt for MapComponent {}
 
 /// The style to draw: `base` plus whichever overlays are on.
-fn active_style(base: &Arc<StyleSpec>, transit: bool) -> Arc<StyleSpec> {
-    if transit {
-        Arc::new(style::transit::with_transit(base))
-    } else {
-        base.clone()
+fn active_style(base: &Arc<StyleSpec>, transit: bool, bikes: bool) -> Arc<StyleSpec> {
+    match (transit, bikes) {
+        (true, _) => Arc::new(style::transit::with_transit(base)),
+        (false, true) => Arc::new(style::bike::with_bikes(base)),
+        (false, false) => base.clone(),
     }
 }
 
@@ -192,6 +192,7 @@ impl Component for MapComponent {
         let night_style: Rc<RefCell<Option<Arc<StyleSpec>>>> =
             use_hook(|| Rc::new(RefCell::new(None)));
         let transit = self.controller.transit;
+        let bikes = self.controller.bikes;
         let night = self.controller.night;
 
         let restyle = {
@@ -202,6 +203,7 @@ impl Component for MapComponent {
             let zoom_dep_cache = zoom_dep_cache.clone();
             let platform = platform.clone();
             move |transit_on: bool| {
+                let bikes_on = *bikes.peek();
                 // The dark style at night, once there; the day one meanwhile.
                 let base = match (*night.peek(), night_style.borrow().clone()) {
                     (true, Some(dark)) => {
@@ -213,9 +215,9 @@ impl Component for MapComponent {
                         base_style.borrow().clone()
                     }
                 };
-                let active = active_style(&base, transit_on);
+                let active = active_style(&base, transit_on, bikes_on);
                 log::debug!(
-                    "[style] restyle transit={transit_on} base={} layers={}",
+                    "[style] restyle transit={transit_on} bikes={bikes_on} base={} layers={}",
                     active.tile_url_template,
                     active.layers.len()
                 );
@@ -247,6 +249,8 @@ impl Component for MapComponent {
             let mut first_run = true;
             move || {
                 let transit_on = *transit.read();
+                // Read to re-style on a change too: `restyle` peeks it.
+                let _ = *bikes.read();
                 let night_on = *night.read();
                 if std::mem::take(&mut first_run) {
                     return;
@@ -392,8 +396,8 @@ impl Component for MapComponent {
 
         // On events
         let on_mouse_move = build_on_mouse_move(&input_state);
-        let on_pointer_down = build_on_pointer_down(&input_state);
         let touch_gesture = use_hook(|| Rc::new(RefCell::new(TouchGesture::default())));
+        let on_pointer_down = build_on_pointer_down(&input_state, touch_gesture.clone());
         let on_global_pointer_up = build_on_global_pointer_up(&input_state, touch_gesture.clone());
         let on_wheel = build_on_wheel(&input_state);
         // One handler for the four touch phases: shared, as event handlers aren't `Clone`.
@@ -440,6 +444,9 @@ impl Component for MapComponent {
                             *hovered_screen.borrow(),
                             marker_world,
                             route_overlay.as_deref(),
+                            user_location.map(|location| {
+                                (location.point, overlay::user_location_half_size(&location))
+                            }),
                         );
                         if !layers.is_empty() {
                             let viewport = util::viewport::Viewport::new(

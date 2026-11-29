@@ -56,7 +56,7 @@ pub fn now_unix() -> i64 {
 }
 
 /// `2026-10-20T06:30:00Z`.
-fn iso_utc(unix: i64) -> String {
+pub(crate) fn iso_utc(unix: i64) -> String {
     let (year, month, day) = civil_from_days(unix.div_euclid(86_400));
     let seconds = unix.rem_euclid(86_400);
     format!(
@@ -94,7 +94,7 @@ fn local_time(day: i64, hour: i64, minute: i64) -> i64 {
 }
 
 /// `"Today"`, `"Tomorrow"`, or `"Mon 20 Oct"`.
-fn day_label(unix: i64, now: i64) -> String {
+pub(crate) fn day_label(unix: i64, now: i64) -> String {
     let day = local_day(unix);
     match day - local_day(now) {
         0 => "Today".to_string(),

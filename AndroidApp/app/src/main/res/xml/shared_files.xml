@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What `MainActivity.shareFile` may hand to other apps: the cache's shared/ folder only. -->
+<paths>
+    <cache-path name="shared" path="shared/" />
+</paths>

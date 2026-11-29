@@ -6,7 +6,7 @@
 use crate::components::theme;
 use bytes::Bytes;
 use freya::{icons::lucide, prelude::*};
-use torin::position::Position;
+use torin::{content::Content, position::Position};
 
 use crate::mobile::{Haptic, Screen, haptic, is_back, use_screen};
 
@@ -128,15 +128,15 @@ fn layers_modal(
         }
     };
     let normal = layers.iter().all(|layer| !*layer.enabled.read());
+    // The sheet's width shared out (five tiles of 80 don't fit a phone), else fixed tiles.
+    let tile_width = if screen.compact { Size::flex(1.0) } else { Size::px(80.) };
     let tiles = rect()
         .horizontal()
-        .spacing(12.0)
-        // Centred in the full-width sheet, not bunched on its left.
-        .maybe(screen.compact, |tiles| {
-            tiles.width(Size::fill()).main_align(Alignment::Center)
-        })
+        .spacing(if screen.compact { 6.0 } else { 12.0 })
+        .maybe(screen.compact, |tiles| tiles.width(Size::fill()).content(Content::flex()))
         .child(layer_tile(
             "Normal",
+            tile_width.clone(),
             lucide::map(),
             ACCENT,
             normal,
@@ -145,6 +145,7 @@ fn layers_modal(
         .children(layers.iter().enumerate().map(|(index, layer)| {
             layer_tile(
                 layer.name,
+                tile_width.clone(),
                 layer.icon.clone(),
                 layer.color,
                 *layer.enabled.read(),
@@ -219,6 +220,7 @@ fn layers_modal(
 /// A square tile per choice: its icon, coloured and outlined while `selected`.
 fn layer_tile(
     name: &'static str,
+    width: Size,
     icon: Bytes,
     color: Color,
     selected: bool,
@@ -234,7 +236,7 @@ fn layer_tile(
         .vertical()
         .cross_align(Alignment::Center)
         .spacing(6.0)
-        .width(Size::px(80.))
+        .width(width)
         .cursor(CursorIcon::Pointer)
         .on_press(move |e: Event<PressEventData>| {
             e.stop_propagation();
@@ -272,4 +274,68 @@ fn layer_tile(
                 .color(if selected { theme::text() } else { theme::text_muted() }),
         )
         .into_element()
+}
+
+/// While the cycling layer is on: what its colours mean (see `style::bike`), top-left under the
+/// search field, clear of the map controls on the right.
+#[derive(PartialEq)]
+pub struct BikeLegend {
+    pub enabled: State<bool>,
+}
+
+impl Component for BikeLegend {
+    fn render(&self) -> impl IntoElement {
+        theme::use_theme();
+        let screen = use_screen();
+        if !*self.enabled.read() {
+            return rect().into_element();
+        }
+        use map_component::style::bike::{EASY, GRAVEL, ROUGH, ROUTE};
+        let row = |color: freya::engine::prelude::Color, dashed: bool, text: &'static str| {
+            let color = Color::from_argb(color.a(), color.r(), color.g(), color.b());
+            let dash = |width: f32| {
+                rect()
+                    .width(Size::px(width))
+                    .height(Size::px(4.0))
+                    .corner_radius(2.0f32)
+                    .background(color)
+            };
+            rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(6.0)
+                .child(if dashed {
+                    rect()
+                        .horizontal()
+                        .width(Size::px(14.0))
+                        .spacing(2.0)
+                        .child(dash(6.0))
+                        .child(dash(6.0))
+                } else {
+                    dash(14.0)
+                })
+                .child(
+                    label()
+                        .text(text)
+                        .font_size(crate::mobile::text_size(12.0))
+                        .color(theme::text()),
+                )
+                .into_element()
+        };
+        rect()
+            .position(Position::new_absolute().top(screen.controls_top() + 12.0).left(12.))
+            .layer(Layer::Overlay)
+            .vertical()
+            .spacing(4.0)
+            .padding((8.0f32, 10.0f32))
+            .corner_radius(10.0f32)
+            .background(theme::chip())
+            .shadow((0.0f32, 1.0f32, 4.0f32, 0.0f32, Color::from_argb(60, 0, 0, 0)))
+            .child(row(EASY, false, "Easy: cycleways, paved tracks"))
+            .child(row(EASY, true, "Cycle lane on a road"))
+            .child(row(GRAVEL, false, "Gravel: unpaved tracks"))
+            .child(row(ROUGH, false, "Rough: rough tracks, trails"))
+            .child(row(ROUTE, false, "Signed cycle route"))
+            .into_element()
+    }
 }

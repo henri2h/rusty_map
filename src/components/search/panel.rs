@@ -15,6 +15,7 @@
 //! results.
 
 use crate::components::theme;
+use crate::pages::settings::SettingsOpen;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -69,6 +70,9 @@ const RESULT_ZOOM: f32 = 16.0;
 const PANEL_WIDTH: f32 = 360.0;
 const RESULTS_MAX_HEIGHT: f32 = 320.0;
 const ICON_SIZE: f32 = 18.0;
+/// Around each of the search box's trailing buttons (directions, settings): a bigger target
+/// than the bare icon, without making the box taller.
+const SEARCH_BUTTON_PAD: (f32, f32) = (4.0, 7.0);
 
 /// A kind of place the category chips search the visible map for.
 struct Category {
@@ -269,8 +273,6 @@ impl Component for SearchPanel {
         let input_id = use_a11y();
         let input_focus = use_focus(input_id);
         let screen = use_screen();
-        // The search sheet's pull-to-close; the drawer sheet has detents (`sheet_state`).
-        let pull = use_sheet_pull();
         let sheet_state = use_sheet_state(map.viewport_size);
         let sheet_offset = sheet_state.use_offset();
         // The sheet's scrolled content, so a pull anywhere on it doesn't fight its scrolling.
@@ -317,9 +319,10 @@ impl Component for SearchPanel {
             && !drawer_open
             && (input_focus().is_focused() || has_query || status != SearchStatus::Idle);
         let sheet = screen.compact && (drawer_open || searching);
-        // While typing, the search sheet stays at full height, closed by a pull down; once the
-        // search runs it rests on the drawer's detents, so it can be lowered to browse the
-        // results' pins and raised again — the box's ✕ closes it.
+        // While typing, the search takes the whole screen, a page of its own (closed by its ←,
+        // or back); once the search runs it becomes a sheet resting on the drawer's detents, so
+        // it can be lowered to browse the results' pins and raised again — the box's ✕ closes
+        // it.
         let typing = searching && input_focus().is_focused();
         // Below full height a drag on the drawer's content moves the sheet, not the content.
         let content_scrolls = !screen.compact || typing || sheet_state.content_scrolls();
@@ -409,18 +412,41 @@ impl Component for SearchPanel {
             });
         if !has_query {
             let mut transit = transit.clone();
-            input = input.trailing(
-                rect().cursor(CursorIcon::Pointer).child(
-                    icon(lucide::route(), ACCENT)
-                        .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
-                        .on_press(move |e: Event<PressEventData>| {
-                            e.stop_propagation();
-                            e.prevent_default();
-                            haptic(Haptic::Press);
-                            transit.open_planner(None);
-                        }),
-                ),
-            );
+            // Directions, then settings: settings live here rather than as one more round button
+            // down the map's edge, where only map controls stay.
+            let button = |svg: Bytes, color: Color, alt: &'static str, mut press: Box<dyn FnMut()>| {
+                rect()
+                    .cursor(CursorIcon::Pointer)
+                    .padding(SEARCH_BUTTON_PAD)
+                    .a11y_alt(alt)
+                    // The input claims the pointer otherwise.
+                    .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
+                    .on_press(move |e: Event<PressEventData>| {
+                        e.stop_propagation();
+                        e.prevent_default();
+                        haptic(Haptic::Press);
+                        press();
+                    })
+                    .child(icon(svg, color))
+            };
+            let mut trailing = rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .child(button(
+                    lucide::route(),
+                    ACCENT,
+                    "Directions",
+                    Box::new(move || transit.open_planner(None)),
+                ));
+            if let Some(SettingsOpen(mut settings)) = try_consume_context::<SettingsOpen>() {
+                trailing = trailing.child(button(
+                    lucide::settings(),
+                    theme::text_muted(),
+                    "Settings",
+                    Box::new(move || settings.set(true)),
+                ));
+            }
+            input = input.trailing(trailing);
         } else {
             let mut places = places.clone();
             let mut search = search.clone();
@@ -566,14 +592,15 @@ impl Component for SearchPanel {
             Insets::default()
         });
         let panel = if typing {
-            bottom_sheet(screen, sheet_state.height(sheet_detent), pull.offset())
+            search_page(screen)
         } else if sheet {
             bottom_sheet(screen, sheet_state.height(sheet_detent), sheet_offset)
         } else if screen.compact {
             rect()
                 .position(Position::new_absolute().top(0.0f32).left(0.0f32))
-                // The window's width less the margins on both sides.
-                .width(screen.window_less(24.0))
+                // The whole width: torin counts the margins inside it, so the box itself spans
+                // the window less the margins on both sides.
+                .width(Size::window_percent(100.))
                 .margin((12.0 + screen.insets.top, 12.0, 12.0, 12.0))
                 .padding(8.0f32)
         } else {
@@ -595,8 +622,8 @@ impl Component for SearchPanel {
                     (8.0, 8.0, 8.0, 8.0)
                 })
         };
-        // What pulling the sheet down (or tapping the search sheet's bar) does: end the search;
-        // else (a pull down from the collapsed drawer) close what it shows, as back does.
+        // What pulling the sheet down does: end the search; else (a pull down from the collapsed
+        // drawer) close what it shows, as back does.
         let close_sheet = {
             let mut places = places.clone();
             let mut search = search.clone();
@@ -611,13 +638,11 @@ impl Component for SearchPanel {
                 }
             }
         };
-        let handle = if typing {
-            sheet_handle(pull, close_sheet.clone())
-        } else if sheet {
+        let handle = if sheet && !typing {
             sheet_state.grab_bar(theme::divider())
         } else {
             // Keeps the children's positions, and so the input and its focus, when the pill
-            // turns into the sheet.
+            // turns into the search page or the sheet.
             rect().into_element()
         };
 
@@ -629,12 +654,7 @@ impl Component for SearchPanel {
                 close_sheet();
             }
         };
-        let panel = if typing {
-            panel
-                .on_pointer_down(pull.on_sheet_grab(sheet_scroll))
-                .on_global_pointer_move(pull.on_move())
-                .on_global_pointer_up(pull.on_release(on_close))
-        } else if sheet {
+        let panel = if sheet && !typing {
             panel
                 .on_pointer_down(sheet_state.on_sheet_grab(sheet_scroll))
                 .on_global_pointer_move(sheet_state.on_move())
@@ -813,17 +833,20 @@ fn bottom_sheet(screen: Screen, height: f32, offset: f32) -> Rect {
         ))
 }
 
-/// The grab bar atop the bottom sheet: pulling it down closes the sheet (see `close_sheet`); a
-/// tap toggles a place's sheet between half and full height, or closes the search. Pulls start
-/// here only, so scrolling the sheet's content never drags it.
-fn sheet_handle(pull: SheetPull, mut on_press: impl FnMut() + 'static) -> Element {
-    SheetHandle::new(pull)
-        .handle_color(theme::divider())
-        .on_press(move |_| {
-            haptic(Haptic::Press);
-            on_press();
-        })
-        .into_element()
+/// The search while typing, on a phone: the whole screen, the box at the top (below the status
+/// bar) where the floating one was, suggestions and results under it, all above the keyboard.
+fn search_page(screen: Screen) -> Rect {
+    rect()
+        .position(Position::new_absolute().top(0.0f32).left(0.0f32))
+        .width(Size::window_percent(100.))
+        .height(Size::window_percent(100.))
+        // Content kept above the keyboard, which covers the window rather than shrinking it.
+        .padding((
+            8.0 + screen.insets.top,
+            16.0,
+            16.0 + screen.insets.bottom_covered(),
+            16.0,
+        ))
 }
 
 /// A transit view (tapped track, a line, or a trip) under a "Back" row returning to what was there.

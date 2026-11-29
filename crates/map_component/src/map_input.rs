@@ -39,8 +39,8 @@ pub struct TappedFeature {
 pub struct MapTap {
     pub lon: f64,
     pub lat: f64,
-    /// A right-click: reported wherever it lands, labels and lines included, without
-    /// hit-testing — the app's "what is here" gesture.
+    /// A right-click or a long press: reported wherever it lands, labels and lines included,
+    /// without hit-testing — the app's "what is here" gesture.
     pub secondary: bool,
 }
 
@@ -218,13 +218,66 @@ pub fn build_on_mouse_move(s: &MapInputState) -> impl FnMut(Event<MouseEventData
     }
 }
 
-pub fn build_on_pointer_down(s: &MapInputState) -> impl FnMut(Event<PointerEventData>) + 'static {
+/// A finger held this long without moving is a long press.
+const LONG_PRESS: time::Duration = time::Duration::from_millis(500);
+/// How far (screen pixels) a held finger may wander and still make a long press.
+const LONG_PRESS_SLOP_PX: f64 = 10.0;
+
+/// A press on the map starts a gesture (see [`build_on_global_pointer_up`]). A finger held
+/// still for [`LONG_PRESS`] is a long press, reported at once as a secondary tap (as a
+/// right-click is), and its release then does nothing.
+pub fn build_on_pointer_down(
+    s: &MapInputState,
+    gesture: Rc<RefCell<TouchGesture>>,
+) -> impl FnMut(Event<PointerEventData>) + 'static {
     let mut initial_touch = s.initial_touch;
     let mut initial_center = s.initial_center;
     let center = s.center;
+    let zoom = s.zoom;
+    let rotation = s.rotation;
+    let style = s.style.clone();
+    let platform = s.platform.clone();
+    let on_map_tapped = s.on_map_tapped.clone();
+    // Which press a long press timer belongs to: a later one makes it stale.
+    let presses = Rc::new(std::cell::Cell::new(0u64));
     move |event: Event<PointerEventData>| {
-        initial_touch.set(event.element_location());
+        let start = event.element_location();
+        initial_touch.set(start);
         initial_center.set(Some(*center.peek()));
+        let (true, Some(handler)) =
+            (matches!(*event, PointerEventData::Touch(_)), on_map_tapped.clone())
+        else {
+            return;
+        };
+        let press = presses.get() + 1;
+        presses.set(press);
+        let (presses, gesture, style, platform) =
+            (presses.clone(), gesture.clone(), style.clone(), platform.clone());
+        spawn(async move {
+            crate::util::tiles::background_delay(LONG_PRESS).await;
+            // Let go (a tap), pressed again, pinched, or dragged away: no long press.
+            let held = {
+                let gesture = gesture.borrow();
+                gesture.fingers.len() == 1
+                    && !gesture.was_multi_touch()
+                    && distance(gesture.fingers[0].1, start) < LONG_PRESS_SLOP_PX
+            };
+            if presses.get() != press || initial_center.peek().is_none() || !held {
+                return;
+            }
+            // Its release is no tap or drag.
+            initial_center.set(None);
+            let viewport = Viewport::new(*center.peek(), *zoom.peek(), style.borrow().max_real_zoom)
+                .rotated(*rotation.peek());
+            let (world_x, world_y) = viewport.screen_to_world(start.x as f32, start.y as f32);
+            let (lon, lat) = world_to_lonlat(world_x, world_y);
+            handler.call(MapTap {
+                lon,
+                lat,
+                secondary: true,
+            });
+            platform.request_redraw();
+        });
     }
 }
 
@@ -446,6 +499,27 @@ struct Pinch {
     zoom: f32,
     distance: f64,
     midpoint: CursorPoint,
+    /// The line between the fingers (degrees, clockwise on screen) and the map's bearing when
+    /// the twist was taken up (see [`TWIST_START_DEG`]).
+    angle: f64,
+    bearing: f32,
+    /// The fingers have turned past [`TWIST_START_DEG`]: the map turns with them.
+    twisting: bool,
+}
+
+/// Fingers must turn this far before the map does: a pinch to zoom always turns them a little.
+const TWIST_START_DEG: f64 = 12.0;
+/// Let go this close to north, the map snaps back to it.
+const TWIST_SNAP_DEG: f32 = 6.0;
+
+/// The line from `a` to `b`, degrees clockwise on screen (y grows down).
+fn angle_deg(a: CursorPoint, b: CursorPoint) -> f64 {
+    (b.y - a.y).atan2(b.x - a.x).to_degrees()
+}
+
+/// `to - from` in degrees, the short way round: within ±180.
+fn turn_deg(from: f64, to: f64) -> f64 {
+    (to - from + 540.0).rem_euclid(360.0) - 180.0
 }
 
 fn distance(a: CursorPoint, b: CursorPoint) -> f64 {
@@ -456,7 +530,8 @@ fn midpoint(a: CursorPoint, b: CursorPoint) -> CursorPoint {
     CursorPoint::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
 }
 
-/// Touch gestures: one finger pans, two pinch-zoom around their midpoint (and pan with it).
+/// Touch gestures: one finger pans, two pinch-zoom around their midpoint (and pan with it), and
+/// twisted turn the map about the screen's centre.
 /// Touch never produces `MouseMove`, so [`build_on_mouse_move`]'s drag never runs on a touch
 /// screen; a one-finger drag pans here instead, from the same `initial_touch`/`initial_center`
 /// anchor `on_pointer_down` sets, which `on_global_pointer_up` then finishes as usual.
@@ -464,7 +539,7 @@ pub fn build_on_touch(
     s: &MapInputState,
     gesture: Rc<RefCell<TouchGesture>>,
 ) -> impl FnMut(Event<TouchEventData>) + 'static {
-    let rotation = s.rotation;
+    let mut rotation = s.rotation;
     let tile_cache = s.tile_cache.clone();
     let zoom_dep_cache = s.zoom_dep_cache.clone();
     let style = s.style.clone();
@@ -497,6 +572,9 @@ pub fn build_on_touch(
                         zoom: *zoom.peek(),
                         distance: distance(a, b).max(1.0),
                         midpoint: midpoint(a, b),
+                        angle: angle_deg(a, b),
+                        bearing: rotation.peek().map_or(0.0, |rotation| rotation.bearing),
+                        twisting: false,
                     });
                     // Not a pan nor a tap any more: `on_global_pointer_up` leaves it alone.
                     initial_center.set(None);
@@ -508,7 +586,17 @@ pub fn build_on_touch(
                     gesture.multi_at = Some(time::Instant::now());
                 }
                 gesture.fingers.retain(|(finger, _)| *finger != id);
-                if gesture.pinch.take().is_some() && !gesture.fingers.is_empty() {
+                let pinch = gesture.pinch.take();
+                // Turned back to about north: north it is.
+                let bearing: Option<f32> = rotation.peek().as_ref().map(|turned| turned.bearing);
+                if pinch.as_ref().is_some_and(|pinch| pinch.twisting)
+                    && let Some(bearing) = bearing
+                    && (bearing.abs() < TWIST_SNAP_DEG || (360.0 - bearing).abs() < TWIST_SNAP_DEG)
+                {
+                    rotation.set(None);
+                    platform.request_redraw();
+                }
+                if pinch.is_some() && !gesture.fingers.is_empty() {
                     gesture.reanchor = true;
                 }
                 if gesture.fingers.is_empty() {
@@ -538,6 +626,28 @@ pub fn build_on_touch(
                 return;
             }
             *last = time::Instant::now();
+        }
+
+        // Two fingers turning: the map turns with them, about the screen's centre.
+        let fingers = gesture.fingers.clone();
+        if let (Some(pinch), [(_, a), (_, b)]) = (gesture.pinch.as_mut(), &fingers[..]) {
+            let angle = angle_deg(*a, *b);
+            let turned = turn_deg(pinch.angle, angle);
+            if !pinch.twisting && turned.abs() >= TWIST_START_DEG {
+                // Taken up from here, so the map doesn't jump by the dead zone.
+                pinch.twisting = true;
+                pinch.angle = angle;
+                pinch.bearing = rotation.peek().map_or(0.0, |rotation| rotation.bearing);
+            } else if pinch.twisting {
+                let size = viewport_size.peek().size;
+                // Fingers turning clockwise turn the map clockwise: what's at the top of the
+                // screen comes from further anticlockwise.
+                let bearing = (pinch.bearing - turned as f32).rem_euclid(360.0);
+                rotation.set(Some(MapRotation {
+                    bearing,
+                    pivot: (size.width / 2.0, size.height / 2.0),
+                }));
+            }
         }
 
         let max_real_zoom = style.borrow().max_real_zoom;

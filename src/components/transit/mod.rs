@@ -7,7 +7,7 @@ mod planner;
 mod trip;
 mod ui;
 mod views;
-mod when;
+pub(crate) mod when;
 
 pub(crate) use api::days_from_civil;
 pub use api::{Mode, SOURCES_URL};

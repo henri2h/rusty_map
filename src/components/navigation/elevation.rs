@@ -1,4 +1,4 @@
-//! Elevation along a walk, from the IGN Géoplateforme altimetry service (`elevationLine`):
+//! Elevation along a walk or a ride, from the IGN Géoplateforme altimetry service (`elevationLine`):
 //! heights sampled along a line, RGE ALTI in France, a world model elsewhere. Transitous'
 //! router has no elevation data (its steps report 0 m up and down even up Montmartre).
 
@@ -6,7 +6,10 @@ use serde::Deserialize;
 
 use map_component::util::tiles::{FetchError, client};
 
-use super::geo::{cumulative, distance_m, point_at};
+use super::{
+    geo::{cumulative, distance_m, point_at},
+    route::{Profile as RouteProfile, Route},
+};
 use crate::components::transit::on_background;
 
 const API: &str = "https://data.geopf.fr/altimetrie/1.0/calcul/alti/rest/elevationLine.json";
@@ -33,7 +36,126 @@ pub struct Profile {
     pub max_m: f64,
 }
 
+/// A sustained climb along a route: from a low point to the top, dips of less than
+/// [`CLIMB_DIP_M`] on the way not breaking it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Climb {
+    /// Metres along the route where it starts and tops out.
+    pub start_m: f64,
+    pub end_m: f64,
+    /// Metres gained, bottom to top.
+    pub gain_m: f64,
+    /// The steepest [`GRADE_SPAN_M`] of it, as a fraction (0.08 is 8 %).
+    pub max_grade: f64,
+}
+
+impl Climb {
+    pub fn length_m(&self) -> f64 {
+        self.end_m - self.start_m
+    }
+
+    /// Its average grade, as a fraction.
+    pub fn grade(&self) -> f64 {
+        self.gain_m / self.length_m().max(1.0)
+    }
+
+    /// Worth telling a rider about as it comes: steep enough to change gear for, long enough
+    /// not to be a ramp — or a bridge, which the terrain model sees as the river below it.
+    pub fn notable(&self) -> bool {
+        self.gain_m >= 15.0 && self.grade() >= 0.04 && self.length_m() >= 200.0
+    }
+}
+
+/// Grades are read over this many metres: the samples are 20–80 m apart and the terrain model
+/// has bumps (bridges, cuttings) a rider never feels.
+pub const GRADE_SPAN_M: f64 = 100.0;
+/// Climbs are found on heights this far apart…
+const CLIMB_STEP_M: f64 = 25.0;
+/// …and a drop of more than this from the highest point so far ends one.
+const CLIMB_DIP_M: f64 = 8.0;
+/// Shallower or smaller rises aren't climbs.
+const CLIMB_MIN_GAIN_M: f64 = 10.0;
+const CLIMB_MIN_GRADE: f64 = 0.03;
+
 impl Profile {
+    /// The grade `along` metres in, as a fraction (positive uphill): over [`GRADE_SPAN_M`]
+    /// around it.
+    pub fn grade_at(&self, along: f64) -> f64 {
+        let half = GRADE_SPAN_M / 2.0;
+        let end = self.samples.last().map_or(0.0, |(at, _)| *at);
+        let (from, to) = ((along - half).max(0.0), (along + half).min(end));
+        if to - from < 1.0 {
+            return 0.0;
+        }
+        (self.height_at(to) - self.height_at(from)) / (to - from)
+    }
+
+    /// The route's climbs, in order.
+    pub fn climbs(&self) -> Vec<Climb> {
+        let end = self.samples.last().map_or(0.0, |(at, _)| *at);
+        if end < CLIMB_STEP_M * 2.0 {
+            return Vec::new();
+        }
+        // Heights every step, each averaged over the grade span (smoothing the model's bumps).
+        let steps = (end / CLIMB_STEP_M) as usize;
+        let half = (GRADE_SPAN_M / 2.0 / CLIMB_STEP_M).round() as i64;
+        let raw: Vec<f64> = (0..=steps)
+            .map(|i| self.height_at(i as f64 * CLIMB_STEP_M))
+            .collect();
+        let heights: Vec<f64> = (0..raw.len() as i64)
+            .map(|i| {
+                let window = (i - half).max(0) as usize..=((i + half) as usize).min(raw.len() - 1);
+                let count = window.clone().count() as f64;
+                raw[window].iter().sum::<f64>() / count
+            })
+            .collect();
+        let at = |index: usize| (index as f64 * CLIMB_STEP_M).min(end);
+
+        let mut climbs = Vec::new();
+        let span = (GRADE_SPAN_M / CLIMB_STEP_M).round().max(1.0) as usize;
+        let mut close = |mut start: usize, mut top: usize| {
+            // Not the flat run-up or the plateau: from where the next span climbs, to where
+            // the last one did.
+            let rises = |from: usize, to: usize| {
+                (heights[to] - heights[from]) / (at(to) - at(from)).max(1.0) >= CLIMB_MIN_GRADE
+            };
+            while start + span <= top && !rises(start, start + span) {
+                start += 1;
+            }
+            while top >= start + span && !rises(top - span, top) {
+                top -= 1;
+            }
+            let gain = heights[top] - heights[start];
+            let length = at(top) - at(start);
+            if gain >= CLIMB_MIN_GAIN_M && length > 0.0 && gain / length >= CLIMB_MIN_GRADE {
+                let max_grade = (start..=top)
+                    .map(|index| self.grade_at(at(index)))
+                    .fold(0.0, f64::max);
+                climbs.push(Climb {
+                    start_m: at(start),
+                    end_m: at(top),
+                    gain_m: gain,
+                    max_grade,
+                });
+            }
+        };
+        let (mut start, mut top) = (0, 0);
+        for index in 1..heights.len() {
+            if heights[index] > heights[top] {
+                top = index;
+            } else if heights[top] - heights[index] > CLIMB_DIP_M {
+                close(start, top);
+                (start, top) = (index, index);
+            }
+            // Still lower than where it started: the climb starts from here.
+            if heights[index] < heights[start] {
+                (start, top) = (index, index);
+            }
+        }
+        close(start, top);
+        climbs
+    }
+
     /// The height `along` metres into the walk, between the samples either side.
     pub fn height_at(&self, along: f64) -> f64 {
         let index = self.samples.partition_point(|(at, _)| *at < along);
@@ -46,6 +168,22 @@ impl Profile {
             (None, None) => 0.0,
         }
     }
+}
+
+/// `route` with its climbs, when it's a ride without them yet: from its elevation profile. A
+/// bonus: failing leaves the route as it was.
+pub async fn with_climbs(mut route: Route) -> Route {
+    if route.profile != RouteProfile::Bike || !route.climbs.is_empty() {
+        return route;
+    }
+    match fetch_profile(route.points.clone()).await {
+        Ok(profile) => {
+            route.climbs = profile.climbs();
+            log::debug!("[elevation] climbs along the ride: {:?}", route.climbs);
+        }
+        Err(err) => log::info!("[elevation] no climbs along the ride ({err:?})"),
+    }
+    route
 }
 
 /// The profile of `points` (`(lon, lat)`, the route's path).

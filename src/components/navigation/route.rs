@@ -22,6 +22,7 @@ use map_component::util::tiles::FetchError;
 
 use super::{
     cameras::DangerZone,
+    elevation::Climb,
     geo::cumulative,
     maneuvers::{
         GivenStep, Lane, LaneDirection, Maneuver, ManeuverKind, RawStep, assemble, build,
@@ -104,9 +105,130 @@ pub struct Route {
     /// Speed camera danger zones along the route (driving), in order. Empty when not fetched
     /// (see `cameras::with_danger_zones`).
     pub danger_zones: Vec<DangerZone>,
-    /// Valhalla's encoded polyline of the route, for fetching its speed limits later (see
-    /// [`with_speed_limits`]).
+    /// What a bike route rides on (from OpenStreetMap): from each entry's metres along it to the
+    /// next's. Empty when not fetched (see [`with_ways`]).
+    pub ways: Vec<(f64, Way)>,
+    /// A ride's climbs, in order (see `elevation::with_climbs`). Empty when not fetched, or flat.
+    pub climbs: Vec<Climb>,
+    /// Bike-share: the shared bike ridden, between walks to and from it. `None` on your own.
+    pub rental: Option<Rental>,
+    /// Valhalla's encoded polyline of the route, for fetching its speed limits (driving) or
+    /// ways (cycling) later (see [`with_speed_limits`], [`with_ways`]).
     pub geometry: Option<String>,
+}
+
+/// What a stretch of a bike route rides on: how safe and how smooth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Way {
+    /// Away from traffic: a cycleway, or a lane kerbed off the road.
+    CyclePath,
+    /// A painted lane on the road.
+    CycleLane,
+    /// Residential streets, small roads, paths a bike may take.
+    Quiet,
+    /// Gravel, dirt, grass: forest and farm tracks.
+    Unpaved,
+    /// Main roads, or fast ones (70 km/h and up).
+    Busy,
+}
+
+impl Way {
+    /// Safest first.
+    pub const ALL: [Way; 5] = [Way::CyclePath, Way::CycleLane, Way::Quiet, Way::Unpaved, Way::Busy];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CyclePath => "Cycle path",
+            Self::CycleLane => "Cycle lane",
+            Self::Quiet => "Quiet road",
+            Self::Unpaved => "Unpaved",
+            Self::Busy => "Busy road",
+        }
+    }
+
+    /// From a Valhalla edge's `use`, `cycle_lane`, `unpaved`, `road_class` and speed limit. A
+    /// cycleway counts as a path even unpaved (a gravel greenway is still away from cars).
+    fn of(edge: &TraceEdgeJson) -> Self {
+        if edge.kind == "cycleway" || edge.cycle_lane == "separated" {
+            return Self::CyclePath;
+        }
+        if edge.unpaved {
+            return Self::Unpaved;
+        }
+        if edge.cycle_lane == "dedicated" {
+            return Self::CycleLane;
+        }
+        let main = matches!(
+            edge.road_class.as_str(),
+            "motorway" | "trunk" | "primary" | "secondary"
+        );
+        if main || edge.limit_kmh().is_some_and(|kmh| kmh >= 70) {
+            Self::Busy
+        } else {
+            Self::Quiet
+        }
+    }
+}
+
+/// A bike-share bike on a route: walked to, ridden, left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rental {
+    /// Who runs it, as riders know them: "Vélib'", "Voi", "Lime"…
+    pub operator: String,
+    /// Pedal-assisted.
+    pub electric: bool,
+    /// Metres along the route where it's picked up and left.
+    pub pickup_m: f64,
+    pub dropoff_m: f64,
+    /// Where it's left, `(lon, lat)`…
+    pub dropoff: (f64, f64),
+    /// …and that station's name, when it must go back to a station and the station has one
+    /// worth showing.
+    pub dropoff_station: Option<String>,
+    /// It must be left at a station (docked bikes); else anywhere the operator allows.
+    pub to_station: bool,
+}
+
+impl Rental {
+    /// "Vélib' e-bike", "Voi bike".
+    pub fn bike(&self) -> String {
+        format!("{} {}", self.operator, if self.electric { "e-bike" } else { "bike" })
+    }
+}
+
+/// An operator's name from Transitous' `providerId` (e.g.
+/// `fr-velib-velos-et-bornes-disponibilite-temps-reel`) or `systemName` ("Voi Technology AB",
+/// "Lime Paris Proper"), else that `systemName` as it is.
+fn operator_name(provider_id: &str, system_name: &str) -> String {
+    const KNOWN: [(&str, &str); 7] = [
+        ("velib", "Vélib'"),
+        ("velov", "Vélo'v"),
+        ("voi", "Voi"),
+        ("lime", "Lime"),
+        ("dott", "Dott"),
+        ("tier", "Tier"),
+        ("bird", "Bird"),
+    ];
+    let (id, system) = (provider_id.to_lowercase(), system_name.to_lowercase());
+    KNOWN
+        .iter()
+        .find(|(key, _)| id.contains(key) || system.split_whitespace().any(|word| word == *key))
+        .map(|(_, name)| name.to_string())
+        .unwrap_or_else(|| {
+            let name = system_name.trim();
+            if name.is_empty() { "Shared".to_string() } else { name.to_string() }
+        })
+}
+
+/// A station name worth showing a rider: feeds also carry ids ("id_51080"), placeholders
+/// ("updated") and tags ("*BIKE* - 1 RUE LAMARCK").
+fn station_name(raw: Option<&str>) -> Option<String> {
+    let name = raw?.trim().trim_start_matches("*BIKE* - ").trim();
+    let junk = name.is_empty()
+        || name.eq_ignore_ascii_case("updated")
+        || name.starts_with("id_")
+        || name.chars().all(|c| c.is_ascii_digit() || c == '_' || c == '-');
+    (!junk).then(|| name.to_string())
 }
 
 /// What kind of bike a ride is planned for: which surfaces suit it and how fast it goes.
@@ -163,6 +285,13 @@ pub struct RouteOptions {
     /// Keep to cycle paths and quiet streets, even at a detour.
     #[serde(default)]
     pub avoid_busy_roads: bool,
+    /// Ride a bike-share bike rather than your own (see [`fetch_rentals`]).
+    #[serde(default)]
+    pub bike_share: bool,
+    /// Public transport: taking your bike along, riding to and from the stops (see
+    /// `transit::journey::plan`).
+    #[serde(default)]
+    pub bike_on_transit: bool,
 }
 
 impl RouteOptions {
@@ -253,6 +382,21 @@ impl Route {
         }
     }
 
+    /// Metres on each [`Way`], in [`Way::ALL`]'s order, leaving out those not ridden. Empty
+    /// when the ways aren't known.
+    pub fn way_lengths(&self) -> Vec<(Way, f64)> {
+        let mut lengths = [0.0; Way::ALL.len()];
+        for (index, (start, way)) in self.ways.iter().enumerate() {
+            let end = self.ways.get(index + 1).map_or(self.distance_m, |(next, _)| *next);
+            lengths[Way::ALL.iter().position(|each| each == way).unwrap_or(0)] += end - start;
+        }
+        Way::ALL
+            .into_iter()
+            .zip(lengths)
+            .filter(|(_, metres)| *metres > 0.5)
+            .collect()
+    }
+
     /// Metres along the path at `maneuver`.
     pub fn along_at(&self, maneuver: &Maneuver) -> f64 {
         self.along[maneuver.at.min(self.along.len() - 1)]
@@ -332,6 +476,15 @@ pub async fn fetch_routes(
     if waypoints.places.len() < 2 {
         return Err(FetchError::InvalidData);
     }
+    // Bike-share goes straight there: a stop would mean leaving the bike and finding another.
+    if profile == Profile::Bike && options.bike_share {
+        let (from, to) = (waypoints.places[0], waypoints.places[waypoints.places.len() - 1]);
+        let mut routes = fetch_rentals(from, to).await?;
+        if !alternatives {
+            routes.truncate(1);
+        }
+        return Ok(routes);
+    }
     if profile != Profile::Walk {
         let alternatives = alternatives && waypoints.places.len() == 2;
         match fetch_valhalla(profile, &waypoints, options, alternatives).await {
@@ -381,6 +534,16 @@ fn join_routes(legs: Vec<Route>, stop_names: &[String]) -> Option<Route> {
                 .into_iter()
                 .map(|(start, limit)| (start + distance_before, limit)),
         );
+        joined.ways.extend(
+            leg.ways
+                .into_iter()
+                .map(|(start, way)| (start + distance_before, way)),
+        );
+        joined.climbs.extend(leg.climbs.into_iter().map(|climb| Climb {
+            start_m: climb.start_m + distance_before,
+            end_m: climb.end_m + distance_before,
+            ..climb
+        }));
         joined.danger_zones.extend(leg.danger_zones.into_iter().map(|zone| DangerZone {
             start_m: zone.start_m + distance_before,
             end_m: zone.end_m + distance_before,
@@ -391,12 +554,91 @@ fn join_routes(legs: Vec<Route>, stop_names: &[String]) -> Option<Route> {
         joined.geometry = None;
     }
     joined.along = cumulative(&joined.points);
-    let along = &joined.along;
-    for index in 0..joined.maneuvers.len().saturating_sub(1) {
-        let (at, next) = (joined.maneuvers[index].at, joined.maneuvers[index + 1].at);
-        joined.maneuvers[index].distance_m = along[next.min(along.len() - 1)] - along[at.min(along.len() - 1)];
-    }
+    respace(&mut joined.maneuvers, &joined.along);
     Some(joined)
+}
+
+/// Each of `maneuvers`' distance to the next, from `along` (metres at each point).
+fn respace(maneuvers: &mut [Maneuver], along: &[f64]) {
+    for index in 0..maneuvers.len().saturating_sub(1) {
+        let (at, next) = (maneuvers[index].at, maneuvers[index + 1].at);
+        maneuvers[index].distance_m = along[next.min(along.len() - 1)] - along[at.min(along.len() - 1)];
+    }
+}
+
+/// After a bike-share bike is picked up, the rest of the trip from `from` (`(lat, lon)`):
+/// riding it — as your own, so not to another bike — then, when it must go back to a station,
+/// to that station ([`ManeuverKind::DropOff`]) and walking on to `to`.
+pub async fn fetch_rest_of_rental(
+    from: (f64, f64),
+    rental: &Rental,
+    to: (f64, f64),
+    options: RouteOptions,
+) -> Result<Route, FetchError> {
+    let options = RouteOptions { bike_share: false, ..options };
+    let dropoff = (rental.dropoff.1, rental.dropoff.0);
+    if !rental.to_station {
+        return fetch_route(Profile::Bike, Waypoints::new(from, &[], to), options).await;
+    }
+    let ride = fetch_route(Profile::Bike, Waypoints::new(from, &[], dropoff), options).await?;
+    let walk = fetch_route(Profile::Walk, Waypoints::new(dropoff, &[], to), options).await?;
+    let ridden = ride.distance_m;
+    let mut route = join_routes(vec![ride, walk], &[String::new()]).ok_or(FetchError::InvalidData)?;
+    if let Some(maneuver) =
+        route.maneuvers.iter_mut().find(|maneuver| maneuver.kind == ManeuverKind::Waypoint)
+    {
+        maneuver.kind = ManeuverKind::DropOff;
+        maneuver.street = rental.dropoff_station.clone();
+    }
+    route.rental = Some(Rental {
+        pickup_m: 0.0,
+        dropoff_m: ridden,
+        ..rental.clone()
+    });
+    Ok(route)
+}
+
+/// The longest bike-share trip asked for, seconds.
+const RENTAL_MAX_S: u32 = 3600;
+
+/// Bike-share trips from `from` to `to` (`(lat, lon)`): Transitous' `RENTAL` direct mode, which
+/// knows the bikes and docks of the operators' live feeds (GBFS). Walk, ride, walk; one per
+/// operator, quickest first, at most three.
+pub async fn fetch_rentals(from: (f64, f64), to: (f64, f64)) -> Result<Vec<Route>, FetchError> {
+    let response: PlanJson = on_background(async move {
+        let query = [
+            ("fromPlace", format!("{},{}", from.0, from.1)),
+            ("toPlace", format!("{},{}", to.0, to.1)),
+            ("directModes", "RENTAL".to_string()),
+            ("directRentalFormFactors", "BICYCLE".to_string()),
+            ("transitModes", String::new()),
+            // An hour is plenty for a city bike, and the search grows with it: six hours (as
+            // for your own bike) takes Transitous past a minute.
+            ("maxDirectTime", RENTAL_MAX_S.to_string()),
+            ("detailedLegs", "true".to_string()),
+        ];
+        get_json("/v6/plan", &query).await
+    })
+    .await?;
+    let mut routes: Vec<Route> = Vec::new();
+    for itinerary in response.direct {
+        let Some(route) = parse_itinerary(itinerary, Profile::Bike) else {
+            continue;
+        };
+        let operator = route.rental.as_ref().map(|rental| rental.operator.clone());
+        let seen = routes
+            .iter()
+            .any(|other| other.rental.as_ref().map(|rental| &rental.operator) == operator.as_ref());
+        if operator.is_some() && !seen {
+            routes.push(route);
+        }
+    }
+    routes.sort_by(|a, b| a.duration_s.total_cmp(&b.duration_s));
+    routes.truncate(3);
+    if routes.is_empty() {
+        return Err(FetchError::InvalidData);
+    }
+    Ok(routes)
 }
 
 /// IGN's route, else Transitous'. Neither takes [`RouteOptions`].
@@ -588,6 +830,9 @@ fn parse_ign(json: IgnRouteJson, profile: Profile) -> Option<Route> {
         source: RouteSource::Ign,
         speed_limits: Vec::new(),
         danger_zones: Vec::new(),
+        ways: Vec::new(),
+        climbs: Vec::new(),
+        rental: None,
         geometry: None,
     })
 }
@@ -649,8 +894,11 @@ pub async fn with_speed_limits(mut route: Route) -> Route {
     else {
         return route;
     };
-    match on_background(async move { fetch_speed_limits(&geometry).await }).await {
-        Ok(edges) => route.speed_limits = speed_limits_along(&edges, route.distance_m),
+    let attributes = ["edge.speed_limit", "edge.length"];
+    match on_background(async move { fetch_trace(&geometry, "auto", &attributes).await }).await {
+        Ok(edges) => {
+            route.speed_limits = runs_along(&edges, route.distance_m, TraceEdgeJson::limit_kmh)
+        }
         Err(err) => log::info!("[navigation] no speed limits ({err:?})"),
     }
     route
@@ -658,15 +906,44 @@ pub async fn with_speed_limits(mut route: Route) -> Route {
 
 const VALHALLA_TRACE_API: &str = "https://valhalla1.openstreetmap.de/trace_attributes";
 
-/// The road stretches (edges) under a Valhalla route's `geometry`, with their speed limits:
-/// `trace_attributes` walking the route's own shape (`edge_walk`: it is already on the roads).
-async fn fetch_speed_limits(geometry: &str) -> Result<Vec<TraceEdgeJson>, FetchError> {
+/// `route` with its [`Way`]s, when it's a Valhalla bike route without them yet. A bonus, like
+/// [`with_speed_limits`]: failing leaves the route as it was.
+pub async fn with_ways(mut route: Route) -> Route {
+    let Some(geometry) = route.geometry.clone().filter(|geometry| {
+        route.profile == Profile::Bike && !geometry.is_empty() && route.ways.is_empty()
+    }) else {
+        return route;
+    };
+    let attributes = [
+        "edge.length",
+        "edge.use",
+        "edge.road_class",
+        "edge.cycle_lane",
+        "edge.unpaved",
+        "edge.speed_limit",
+    ];
+    match on_background(async move { fetch_trace(&geometry, "bicycle", &attributes).await }).await
+    {
+        Ok(edges) => route.ways = runs_along(&edges, route.distance_m, Way::of),
+        Err(err) => log::info!("[navigation] no ways along the ride ({err:?})"),
+    }
+    route
+}
+
+/// The road stretches (edges) under a Valhalla route's `geometry`, with their `attributes`:
+/// `trace_attributes` walking the route's own shape (`edge_walk`: it is already on the roads),
+/// as `costing` would.
+async fn fetch_trace(
+    geometry: &str,
+    costing: &str,
+    attributes: &[&str],
+) -> Result<Vec<TraceEdgeJson>, FetchError> {
     let request = serde_json::json!({
         "encoded_polyline": geometry,
-        "costing": "auto",
+        "costing": costing,
         "shape_match": "edge_walk",
         "filters": {
-            "attributes": ["edge.speed_limit", "edge.length"],
+            "attributes": attributes,
             "action": "include",
         },
     });
@@ -702,32 +979,53 @@ struct TraceEdgeJson {
     length: f64,
     /// km/h; absent where unknown (Valhalla may also send 0, or 255 for "none").
     speed_limit: Option<serde_json::Value>,
+    /// What the edge is: `road`, `track`, `cycleway`, `footway`… (asked for bike routes only).
+    #[serde(default, rename = "use")]
+    kind: String,
+    #[serde(default)]
+    road_class: String,
+    /// `none`, `shared`, `dedicated` (painted) or `separated`.
+    #[serde(default)]
+    cycle_lane: String,
+    #[serde(default)]
+    unpaved: bool,
+}
+
+impl TraceEdgeJson {
+    fn limit_kmh(&self) -> Option<u16> {
+        self.speed_limit
+            .as_ref()
+            .and_then(serde_json::Value::as_u64)
+            .filter(|kmh| (1..=200).contains(kmh))
+            .map(|kmh| kmh as u16)
+    }
 }
 
 /// The edges' limits as [`Route::speed_limits`]: each from where the edges before it add up
 /// to, scaled onto the route's `distance_m` (the two measure the same roads slightly apart).
-fn speed_limits_along(edges: &[TraceEdgeJson], distance_m: f64) -> Vec<(f64, Option<u16>)> {
+/// `value` of each of `edges` along a route `distance_m` long: from where it changes, metres
+/// along, one entry per change. The edges' lengths are scaled to the route's, which they only
+/// nearly add up to.
+fn runs_along<T: PartialEq>(
+    edges: &[TraceEdgeJson],
+    distance_m: f64,
+    value: impl Fn(&TraceEdgeJson) -> T,
+) -> Vec<(f64, T)> {
     let total_km: f64 = edges.iter().map(|edge| edge.length).sum();
     if total_km <= 0.0 {
         return Vec::new();
     }
     let scale = distance_m / (total_km * 1000.0);
     let mut start = 0.0;
-    let mut limits: Vec<(f64, Option<u16>)> = Vec::with_capacity(edges.len());
+    let mut runs: Vec<(f64, T)> = Vec::with_capacity(edges.len());
     for edge in edges {
-        let limit = edge
-            .speed_limit
-            .as_ref()
-            .and_then(serde_json::Value::as_u64)
-            .filter(|kmh| (1..=200).contains(kmh))
-            .map(|kmh| kmh as u16);
-        // One entry per change, not per edge.
-        if limits.last().is_none_or(|(_, last)| *last != limit) {
-            limits.push((start, limit));
+        let value = value(edge);
+        if runs.last().is_none_or(|(_, last)| *last != value) {
+            runs.push((start, value));
         }
         start += edge.length * 1000.0 * scale;
     }
-    limits
+    runs
 }
 
 #[derive(Deserialize)]
@@ -927,6 +1225,9 @@ fn parse_valhalla_route(
         source: RouteSource::Valhalla,
         speed_limits: Vec::new(),
         danger_zones: Vec::new(),
+        ways: Vec::new(),
+        climbs: Vec::new(),
+        rental: None,
         geometry,
     })
 }
@@ -970,9 +1271,35 @@ struct ItineraryJson {
 struct LegJson {
     #[serde(default)]
     distance: f64,
+    from: Option<PlaceJson>,
+    to: Option<PlaceJson>,
+    /// On a bike-share leg.
+    rental: Option<RentalJson>,
     leg_geometry: Option<PolylineJson>,
     #[serde(default)]
     steps: Vec<StepJson>,
+}
+
+#[derive(Deserialize)]
+struct PlaceJson {
+    #[serde(default)]
+    name: String,
+    lat: f64,
+    lon: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RentalJson {
+    #[serde(default)]
+    provider_id: String,
+    #[serde(default)]
+    system_name: String,
+    /// `HUMAN`, `ELECTRIC_ASSIST`…
+    propulsion_type: Option<String>,
+    /// `NONE` (anywhere), `ANY_STATION`, `ROUNDTRIP_STATION`.
+    return_constraint: Option<String>,
+    to_station_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -992,11 +1319,33 @@ struct PolylineJson {
 }
 
 fn parse(response: PlanJson, profile: Profile) -> Option<Route> {
-    let itinerary = response.direct.into_iter().next()?;
+    parse_itinerary(response.direct.into_iter().next()?, profile)
+}
+
+fn parse_itinerary(itinerary: ItineraryJson, profile: Profile) -> Option<Route> {
     let mut steps = Vec::new();
     let mut fallback = Vec::new();
     let mut distance_m = 0.0;
+    // A bike-share leg: its bike, where it's picked up and left `(lon, lat)`.
+    let mut rented: Option<(Rental, (f64, f64))> = None;
     for leg in itinerary.legs {
+        if let (Some(rental), Some(from), Some(to)) = (&leg.rental, &leg.from, &leg.to) {
+            let to_station = rental.return_constraint.as_deref().is_some_and(|rule| rule != "NONE");
+            rented = Some((
+                Rental {
+                    operator: operator_name(&rental.provider_id, &rental.system_name),
+                    electric: rental.propulsion_type.as_deref().is_some_and(|kind| kind != "HUMAN"),
+                    pickup_m: 0.0,
+                    dropoff_m: 0.0,
+                    dropoff: (to.lon, to.lat),
+                    dropoff_station: to_station
+                        .then(|| station_name(rental.to_station_name.as_deref().or(Some(&to.name))))
+                        .flatten(),
+                    to_station,
+                },
+                (from.lon, from.lat),
+            ));
+        }
         distance_m += leg.distance;
         if let Some(geometry) = &leg.leg_geometry {
             fallback.extend(decode_polyline(&geometry.points, geometry.precision));
@@ -1018,7 +1367,7 @@ fn parse(response: PlanJson, profile: Profile) -> Option<Route> {
             points: fallback,
         }];
     }
-    let (points, maneuvers) = build(&steps);
+    let (points, mut maneuvers) = build(&steps);
     if points.len() < 2 {
         return None;
     }
@@ -1026,7 +1375,49 @@ fn parse(response: PlanJson, profile: Profile) -> Option<Route> {
     if distance_m <= 0.0 {
         distance_m = *along.last()?;
     }
+    // Bike-share: picking up and leaving the bike, as instructions where they happen.
+    let rental = rented.map(|(mut rental, pickup)| {
+        let nearest = |point: (f64, f64)| {
+            (0..points.len())
+                .min_by(|a, b| {
+                    let gap = |index: usize| super::geo::distance_m(points[index], point);
+                    gap(*a).total_cmp(&gap(*b))
+                })
+                .unwrap_or(0)
+        };
+        let (pickup_at, dropoff_at) = (nearest(pickup), nearest(rental.dropoff));
+        rental.pickup_m = along[pickup_at];
+        rental.dropoff_m = along[dropoff_at];
+        let mark = |kind: ManeuverKind, at: usize, street: Option<String>| Maneuver {
+            kind,
+            street,
+            at,
+            distance_m: 0.0,
+            heading: 0.0,
+            exit: None,
+            lanes: Vec::new(),
+            towards: None,
+            exit_number: None,
+            exit_at: None,
+            exit_angle: None,
+            roads: Vec::new(),
+        };
+        // After whatever else happens there (setting off), before the turn that follows.
+        let place = |maneuvers: &[Maneuver], at: usize| {
+            maneuvers.iter().position(|maneuver| maneuver.at > at).unwrap_or(maneuvers.len())
+        };
+        let index = place(&maneuvers, pickup_at);
+        maneuvers.insert(index, mark(ManeuverKind::PickUp, pickup_at, Some(rental.bike())));
+        let index = place(&maneuvers, dropoff_at).min(maneuvers.len().saturating_sub(1));
+        maneuvers.insert(
+            index,
+            mark(ManeuverKind::DropOff, dropoff_at, rental.dropoff_station.clone()),
+        );
+        respace(&mut maneuvers, &along);
+        rental
+    });
     Some(Route {
+        rental,
         profile,
         points,
         along,
@@ -1036,6 +1427,8 @@ fn parse(response: PlanJson, profile: Profile) -> Option<Route> {
         source: RouteSource::Transitous,
         speed_limits: Vec::new(),
         danger_zones: Vec::new(),
+        ways: Vec::new(),
+        climbs: Vec::new(),
         geometry: None,
     })
 }

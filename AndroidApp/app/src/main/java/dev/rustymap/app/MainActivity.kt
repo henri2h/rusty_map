@@ -80,6 +80,10 @@ class MainActivity : NativeActivity() {
 
     /** Guidance under way (`mobile::set_guidance`): location keeps coming in the background. */
     private var guiding = false
+    /** The next instruction, while guiding: the service's notification shows it. */
+    private var guidanceText = ""
+    /** Recording a trip (`mobile::set_recording`): location keeps coming in the background too. */
+    private var recording = false
     private var notificationsAsked = false
     private val toneGenerator by lazy {
         try {
@@ -104,24 +108,54 @@ class MainActivity : NativeActivity() {
     fun setGuidance(active: Boolean, text: String) {
         runOnUiThread {
             guiding = active
-            val intent = Intent(this, NavigationService::class.java)
-            if (!active) {
-                stopService(intent)
-                return@runOnUiThread
+            guidanceText = text
+            updateService()
+        }
+    }
+
+    /**
+     * Called from Rust (`mobile::set_recording`) on any thread: trip recording on or off. On, it
+     * runs the same foreground service as guidance, so location keeps coming in the background.
+     */
+    @Suppress("unused")
+    fun setRecording(active: Boolean) {
+        runOnUiThread {
+            recording = active
+            if (active) {
+                locationWanted = true
+                startLocation()
             }
-            // The notification needs the permission (Android 13+); guidance runs without it.
-            if (Build.VERSION.SDK_INT >= 33 && !notificationsAsked &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                notificationsAsked = true
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATIONS_REQUEST_CODE)
-            }
-            try {
-                startForegroundService(intent.putExtra(NavigationService.EXTRA_TEXT, text))
-            } catch (e: RuntimeException) {
-                // Not allowed from the background (Android 12+): guidance goes on in the foreground.
-                android.util.Log.w("rusty_map", "navigation service: $e")
-            }
+            updateService()
+        }
+    }
+
+    /** The foreground service runs while guiding or recording; its notification says which. */
+    private fun updateService() {
+        val intent = Intent(this, NavigationService::class.java)
+        if (!guiding && !recording) {
+            stopService(intent)
+            return
+        }
+        val (title, text) = if (guiding) {
+            "Navigating" to guidanceText
+        } else {
+            "Recording a trip" to "Stop it from the map or in Settings."
+        }
+        // The notification needs the permission (Android 13+); guidance runs without it.
+        if (Build.VERSION.SDK_INT >= 33 && !notificationsAsked &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationsAsked = true
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATIONS_REQUEST_CODE)
+        }
+        try {
+            startForegroundService(
+                intent.putExtra(NavigationService.EXTRA_TITLE, title)
+                    .putExtra(NavigationService.EXTRA_TEXT, text)
+            )
+        } catch (e: RuntimeException) {
+            // Not allowed from the background (Android 12+): guidance goes on in the foreground.
+            android.util.Log.w("rusty_map", "navigation service: $e")
         }
     }
 
@@ -211,6 +245,12 @@ class MainActivity : NativeActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Location already allowed, or not yet but turned on in the system settings: the position
+        // shows from the start (`onResume` starts it, asking for the permission first if needed;
+        // a refusal stops the asking until the next launch). With location turned off, nothing is
+        // asked until the location control is tapped.
+        locationWanted = hasLocationPermission() || locationManager.isLocationEnabled
+
         // Draw edge to edge on every version (enforced from API 35) with dark status bar icons
         // over the light map, and report the bars' sizes so the app pads itself.
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -247,13 +287,18 @@ class MainActivity : NativeActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Guiding, location goes on in the background (`NavigationService` keeps it coming); the
-        // heading only turns the map on screen.
-        if (!guiding) stopLocation()
+        // Guiding or recording, location goes on in the background (`NavigationService` keeps it
+        // coming); the heading only turns the map on screen.
+        if (!guiding && !recording) stopLocation()
         stopHeading()
     }
 
-    /** Called from Rust (`mobile::keep_screen_on`) on any thread, e.g. while guiding a walk. */
+    /**
+     * Called from Rust (`mobile::keep_screen_on`) on any thread, while guiding: the screen stays
+     * on, and the app shows over the lock screen — locked with the power button, the next press
+     * brings the directions back without unlocking (anything else still needs the phone
+     * unlocked).
+     */
     @Suppress("unused")
     fun setKeepScreenOn(on: Boolean) {
         runOnUiThread {
@@ -262,6 +307,7 @@ class MainActivity : NativeActivity() {
             } else {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
+            setShowWhenLocked(on)
         }
     }
 
@@ -275,6 +321,30 @@ class MainActivity : NativeActivity() {
                 putExtra(Intent.EXTRA_TEXT, text)
             }
             startActivity(Intent.createChooser(send, null))
+        }
+    }
+
+    /**
+     * Called from Rust (`mobile::share_file`) on any thread: the system share sheet for the file
+     * at `path`, which must be under the cache's `shared/` folder (see `res/xml/shared_files.xml`).
+     */
+    @Suppress("unused")
+    fun shareFile(path: String, mime: String, subject: String) {
+        runOnUiThread {
+            try {
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    this, "$packageName.files", java.io.File(path)
+                )
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, subject)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(send, subject))
+            } catch (e: IllegalArgumentException) {
+                System.err.println("rusty_map: can't share $path: $e")
+            }
         }
     }
 

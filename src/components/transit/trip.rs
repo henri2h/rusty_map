@@ -261,9 +261,17 @@ fn costs(itinerary: &Itinerary, now: i64) -> Vec<String> {
         1 => "1 transfer".to_string(),
         transfers => format!("{transfers} transfers"),
     });
-    let walk = itinerary.walk_s();
-    if walk >= 60 {
-        costs.push(format!("{} walk", duration_text(walk)));
+    // Walking and riding your own bike, each as long as it is.
+    for (mode, word) in [(Mode::Bike, "riding"), (Mode::Walk, "walk")] {
+        let seconds: i64 = itinerary
+            .legs
+            .iter()
+            .filter(|leg| leg.mode == mode)
+            .map(|leg| leg.end - leg.start)
+            .sum();
+        if seconds >= 60 {
+            costs.push(format!("{} {word}", duration_text(seconds)));
+        }
     }
     costs
 }
@@ -294,7 +302,7 @@ fn leg_strip(itinerary: &Itinerary) -> Element {
                     .horizontal()
                     .cross_align(Alignment::Center)
                     .spacing(1.0)
-                    .child(icon(lucide::footprints(), theme::text_muted(), 14.0))
+                    .child(icon(super::ui::mode_icon(leg.mode), theme::text_muted(), 14.0))
                     .child(
                         label()
                             .text(format!("{}", (leg.end - leg.start + 30) / 60))
@@ -751,11 +759,12 @@ fn walk_row(leg: &Leg) -> Element {
             .cross_align(Alignment::Center)
             .spacing(6.0)
             .padding((4.0f32, 0.0f32, 18.0f32, 8.0f32))
-            .child(icon(lucide::footprints(), theme::text_muted(), 15.0))
+            .child(icon(super::ui::mode_icon(leg.mode), theme::text_muted(), 15.0))
             .child(
                 label()
                     .text(format!(
-                        "Walk {}{distance}",
+                        "{} {}{distance}",
+                        if leg.mode == Mode::Bike { "Ride" } else { "Walk" },
                         duration_text((leg.end - leg.start).max(60))
                     ))
                     .font_size(text_size(12.0))
@@ -777,7 +786,7 @@ fn ride_rows(index: usize, leg: &Leg, mut expanded: State<HashSet<usize>>) -> Ve
         Mode::Subway => "metro",
         Mode::Rail => "train",
         Mode::Ferry => "boat",
-        Mode::Walk | Mode::Other => "vehicle",
+        Mode::Walk | Mode::Bike | Mode::Other => "vehicle",
     };
     let operator = [leg.long_name.as_str(), leg.agency.as_str()]
         .into_iter()

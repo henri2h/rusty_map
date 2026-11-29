@@ -39,9 +39,13 @@ use crate::{
 
 use self::{
     cameras::with_danger_zones,
+    elevation::with_climbs,
     geo::{bearing, point_at},
     maneuvers::{ManeuverKind, instruction_text},
-    route::{Profile, Route, RouteOptions, Waypoints, fetch_route, with_speed_limits},
+    route::{
+        Profile, Route, RouteOptions, Way, Waypoints, fetch_route, fetch_rentals,
+        fetch_rest_of_rental, with_speed_limits, with_ways,
+    },
     session::{Progress, Status, Tuning, Update},
 };
 
@@ -192,6 +196,8 @@ pub struct Session {
     pub grace_until: Option<f64>,
     /// The speed camera danger zone the car is in, by index in the route's (see `cameras`).
     pub zone: Option<usize>,
+    /// How the trip went, for its summary on arrival.
+    pub log: TripLog,
 }
 
 impl Session {
@@ -294,6 +300,10 @@ pub struct NavigationController {
     pub map: MapController,
     /// The "along your route" panel open (fuel, chargers, car parks), if any.
     pub panel: State<Option<along::AlongKind>>,
+    /// A stop (or new destination) on offer, its detour worked out, waiting for the traveller
+    /// to take it or not (see [`Self::offer_stop`]).
+    pub offer: State<Option<StopOffer>>,
+    offers: mpsc::UnboundedSender<OfferRequest>,
     /// The fuel its prices are for: remembered.
     pub fuel: State<along::Fuel>,
     /// The next map tap adds a stop there (see [`Self::add_stop`]).
@@ -317,6 +327,9 @@ pub struct NavigationController {
     /// reckoning step to step, or sensor heading to sensor heading. Out of [`Session`] like
     /// [`Self::followed_to`].
     map_heading: Rc<Cell<Option<f32>>>,
+    /// Driving and cycling: the map turned to the way of travel, else north up (on foot it's
+    /// always north up). Remembered between trips (see [`Self::set_direction_up`]).
+    pub direction_up: State<bool>,
 }
 
 impl PartialEq for NavigationController {
@@ -333,6 +346,7 @@ impl PartialEq for NavigationController {
             && Rc::ptr_eq(&self.followed_to, &other.followed_to)
             && Rc::ptr_eq(&self.reckoning, &other.reckoning)
             && Rc::ptr_eq(&self.map_heading, &other.map_heading)
+            && self.direction_up == other.direction_up
     }
 }
 
@@ -350,6 +364,13 @@ impl NavigationController {
             }
         });
         let reckoning = use_hook(|| Rc::new(RefCell::new(None::<Reckoning>)));
+        let offer = use_state(|| None::<StopOffer>);
+        // In this hook's scope, not a tapped row's: the row may be gone when the route comes.
+        let offers = use_hook(move || {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            spawn(offer_task(receiver, offer));
+            sender
+        });
         let limits = use_hook({
             let reckoning = reckoning.clone();
             move || {
@@ -364,6 +385,8 @@ impl NavigationController {
             reroute,
             limits,
             panel: use_state(|| None),
+            offer,
+            offers,
             fuel: use_state(along::Fuel::load),
             picking_stop: use_state(|| false),
             turn_list: use_state(|| false),
@@ -372,6 +395,7 @@ impl NavigationController {
             reckoning,
             reckon_wake: use_hook(|| Rc::new(Notify::new())),
             map_heading: use_hook(|| Rc::new(Cell::new(None))),
+            direction_up: use_state(Orientation::load_direction_up),
         };
         use_hook({
             let mut nav = controller.clone();
@@ -445,6 +469,7 @@ impl NavigationController {
             gps_lost: false,
             grace_until: None,
             zone: None,
+            log: TripLog::default(),
         }));
         if let Some(session) = self.session.peek().as_ref() {
             set_guidance(Some(&session.notification(0)));
@@ -462,6 +487,7 @@ impl NavigationController {
         self.map.set_rotation(None);
         self.map.set_pois(true);
         self.panel.set(None);
+        self.offer.set(None);
         self.picking_stop.set(false);
         self.turn_list.set(false);
         self.map.set_user_location(None);
@@ -471,13 +497,30 @@ impl NavigationController {
         self.session.set(None);
     }
 
+    /// Turns the map to the way of travel while driving or cycling (`true`), or keeps north up —
+    /// at once, and for the next trips.
+    pub fn set_direction_up(&mut self, on: bool) {
+        Orientation { direction_up: on }.save();
+        self.direction_up.set(on);
+        if !on {
+            self.map_heading.set(None);
+            self.map.set_rotation(None);
+        }
+    }
+
+    /// Whether a `profile` trip turns the map to the way of travel.
+    fn heads_up(&self, profile: Profile) -> bool {
+        profile != Profile::Walk && *self.direction_up.peek()
+    }
+
     /// Centres on the walker again after they panned away, or from the overview.
-    pub fn recenter(&mut self) {
+    pub fn recenter(&mut self, insets: mobile::Insets) {
         if let Some(session) = self.session.write().as_mut() {
             session.following = true;
             session.overview = None;
             self.followed_to.set(None);
         }
+        self.follow_now(insets);
     }
 
     /// Shows the whole remaining route, north up — until toggled off (or the re-centre chip),
@@ -485,20 +528,71 @@ impl NavigationController {
     /// Toggled off, following again.
     pub fn toggle_overview(&mut self, insets: mobile::Insets) {
         if self.session.peek().as_ref().is_some_and(|trip| trip.overview.is_some()) {
-            self.end_overview();
+            self.end_overview(insets);
             return;
         }
         self.frame_trip(insets, insets.bottom + BOTTOM_BAR_HEIGHT, &[], true);
     }
 
     /// Back to following from the overview (see [`Self::frame_trip`]).
-    pub fn end_overview(&mut self) {
-        if let Some(trip) = self.session.write().as_mut()
+    pub fn end_overview(&mut self, insets: mobile::Insets) {
+        let ended = if let Some(trip) = self.session.write().as_mut()
             && trip.overview.is_some()
         {
             trip.overview = None;
             trip.following = true;
             self.followed_to.set(None);
+            true
+        } else {
+            false
+        };
+        if ended {
+            self.follow_now(insets);
+        }
+    }
+
+    /// Back on the traveller at once, where the arrow is, at the zoom and turn the fixes would
+    /// give: following otherwise waits for the next fix, and standing still (or with a fix
+    /// only now and then) the map stayed on the whole trip while the button went off.
+    fn follow_now(&mut self, insets: mobile::Insets) {
+        let (route, update, position) = {
+            let session = self.session.peek();
+            let Some(trip) = session.as_ref().filter(|trip| trip.following && !trip.arrived)
+            else {
+                return;
+            };
+            let carried = self
+                .reckoning
+                .borrow()
+                .as_ref()
+                .filter(|reckoning| Rc::ptr_eq(&reckoning.route, &trip.route))
+                .map(|reckoning| {
+                    point_at(&reckoning.route.points, &reckoning.route.along, reckoning.shown)
+                });
+            let Some(position) = carried.or(trip.position.map(|(lat, lon)| (lon, lat))) else {
+                return;
+            };
+            (trip.route.clone(), trip.update, position)
+        };
+        let zoom = *self.map.zoom.peek();
+        let zoom = match (route.profile, update) {
+            (Profile::Car, Some(update)) => drive_zoom(
+                update.speed_mps,
+                update.to_next_m,
+                route.maneuvers.get(update.maneuver),
+                false,
+                zoom,
+            ),
+            _ => zoom.max(FOLLOW_ZOOM),
+        };
+        let heading_up = self.heads_up(route.profile);
+        let pivot = centre_on(&mut self.map, &self.followed_to, position, zoom, heading_up, insets);
+        if let Some(trip) = self.session.write().as_mut() {
+            trip.pivot = Some(pivot);
+        }
+        // Turned as the fixes left it; the next one eases on from there.
+        if heading_up && let Some(bearing) = self.map_heading.get() {
+            self.map.set_rotation(Some(MapRotation { bearing, pivot }));
         }
     }
 
@@ -555,6 +649,7 @@ impl NavigationController {
     /// Takes a location fix (`now`: seconds since the Unix epoch): progress, haptics, arrival,
     /// the remaining route on the map, following the walker, re-routing when off the route.
     pub(crate) fn on_fix(&mut self, fix: Fix, now: f64, insets: mobile::Insets) {
+        let direction_up = *self.direction_up.peek();
         let off_route = {
             let mut guard = self.session.write();
             let Some(walk) = guard.as_mut().filter(|walk| !walk.arrived) else {
@@ -582,6 +677,9 @@ impl NavigationController {
                 .speed_mps
                 .map(f64::from)
                 .or((update.speed_mps > 0.0).then_some(update.speed_mps));
+            let (speed, profile) = (walk.speed_mps, walk.route.profile);
+            let on_route = (update.status == Status::OnRoute).then_some(update.along_m);
+            walk.log.add((fix.lon, fix.lat), on_route, now, speed, profile);
             match update.status {
                 Status::Arrived => {
                     walk.arrived = true;
@@ -747,7 +845,7 @@ impl NavigationController {
                             drive_zoom(update.speed_mps, update.to_next_m, next, held, zoom)
                         }
                     };
-                    let heading_up = route.profile != Profile::Walk;
+                    let heading_up = route.profile != Profile::Walk && direction_up;
                     let pivot =
                         centre_on(&mut self.map, &self.followed_to, position, zoom, heading_up, insets);
                     walk.pivot = Some(pivot);
@@ -858,16 +956,17 @@ impl NavigationController {
             return;
         }
         let zoom = *self.map.zoom.peek();
+        let heading_up = self.heads_up(profile);
         let pivot = centre_on(
             &mut self.map,
             &self.followed_to,
             position,
             zoom,
-            profile != Profile::Walk,
+            heading_up,
             insets,
         );
         // Driving, the map turns as the car is carried round the route (see `on_heading`).
-        if profile == Profile::Car {
+        if profile == Profile::Car && heading_up {
             let target = route_heading(&route, along);
             let eased = match self.map_heading.get() {
                 Some(from) => (from + angle_diff(from, target) * RECKON_EASING).rem_euclid(360.0),
@@ -908,7 +1007,8 @@ impl NavigationController {
         }
         let device = heading.degrees;
         trip.device_heading = Some(device);
-        if trip.route.profile == Profile::Walk {
+        // North up (on foot, or chosen): the sensors point the arrow, not the map.
+        if trip.route.profile == Profile::Walk || !*self.direction_up.peek() {
             let location = *self.map.user_location.peek();
             if let Some(mut location) = location {
                 location.bearing = Some(device);
@@ -938,6 +1038,73 @@ impl NavigationController {
 
     /// Goes by `stop` next (a fuel station, a charger picked on the way): re-routed through it at
     /// once.
+    /// Offers `stop` before adding it: the trip through it (or to it, as the new `destination`)
+    /// is worked out and shown, with what it costs, for the traveller to take
+    /// ([`Self::accept_offer`]) or not ([`Self::decline_offer`]). Without a position yet, or on
+    /// a bike-share trip, there's nothing to compare with: added at once, as before.
+    pub fn offer_stop(&mut self, stop: Endpoint, detail: Option<String>, destination: bool) {
+        let request = self.session.peek().as_ref().and_then(|trip| {
+            let from = trip.position.filter(|_| trip.route.rental.is_none())?;
+            let mut stops: Vec<(String, (f64, f64))> = trip
+                .stops
+                .iter()
+                .map(|stop| (stop.name.clone(), (stop.lat, stop.lon)))
+                .collect();
+            let to = if destination {
+                (stop.lat, stop.lon)
+            } else {
+                stops.insert(0, (stop.name.clone(), (stop.lat, stop.lon)));
+                (trip.destination.lat, trip.destination.lon)
+            };
+            Some(OfferRequest {
+                stop: stop.clone(),
+                waypoints: Waypoints::new(from, &stops, to),
+                profile: trip.route.profile,
+                options: trip.options,
+            })
+        });
+        let Some(request) = request else {
+            if destination {
+                self.set_destination(stop);
+            } else {
+                self.add_stop(stop);
+            }
+            return;
+        };
+        let picked = *self.picking_stop.peek();
+        self.picking_stop.set(false);
+        self.offer.set(Some(StopOffer {
+            stop,
+            detail,
+            destination,
+            picked,
+            route: OfferRoute::Loading,
+        }));
+        let _ = self.offers.send(request);
+    }
+
+    /// Takes the stop on offer: added (or made the destination), and the trip re-routed.
+    pub fn accept_offer(&mut self) {
+        let Some(offer) = self.offer.peek().clone() else {
+            return;
+        };
+        self.offer.set(None);
+        if offer.destination {
+            self.set_destination(offer.stop);
+        } else {
+            self.add_stop(offer.stop);
+        }
+    }
+
+    /// Leaves the stop on offer: back to the list it came from, or to picking on the map.
+    pub fn decline_offer(&mut self) {
+        let picked = self.offer.peek().as_ref().is_some_and(|offer| offer.picked);
+        self.offer.set(None);
+        if picked {
+            self.picking_stop.set(true);
+        }
+    }
+
     pub fn add_stop(&mut self, stop: Endpoint) {
         let from = {
             let mut guard = self.session.write();
@@ -1086,16 +1253,73 @@ fn start_reckoning(
 }
 
 /// Fetches each re-route asked for, and swaps it in (or gives up quietly, trying again later).
+/// A stop on offer (see [`NavigationController::offer_stop`]).
+#[derive(Clone)]
+pub struct StopOffer {
+    pub stop: Endpoint,
+    /// A line under its name: the address, or what it is.
+    pub detail: Option<String>,
+    /// Offered as the new destination (a car park near it), not as a stop on the way.
+    pub destination: bool,
+    /// Picked on the map: going back picks again.
+    picked: bool,
+    pub route: OfferRoute,
+}
+
+/// The trip through a stop on offer.
+#[derive(Clone)]
+pub enum OfferRoute {
+    Loading,
+    Ready(Rc<Route>),
+    Failed,
+}
+
+struct OfferRequest {
+    stop: Endpoint,
+    waypoints: Waypoints,
+    profile: Profile,
+    options: RouteOptions,
+}
+
+/// Works out the trip through each stop offered, for as long as it's still the one on offer.
+async fn offer_task(
+    mut requests: mpsc::UnboundedReceiver<OfferRequest>,
+    mut offer: State<Option<StopOffer>>,
+) {
+    while let Some(request) = requests.recv().await {
+        let result = fetch_route(request.profile, request.waypoints, request.options).await;
+        let mut current = offer.write();
+        // Taken, left, or another one offered meanwhile.
+        let Some(shown) = current.as_mut().filter(|shown| shown.stop == request.stop) else {
+            continue;
+        };
+        shown.route = match result {
+            Ok(route) => OfferRoute::Ready(Rc::new(route)),
+            Err(err) => {
+                log::warn!("[navigation] detour failed: {err:?}");
+                OfferRoute::Failed
+            }
+        };
+    }
+}
+
 async fn reroute_task(
     mut requests: mpsc::UnboundedReceiver<(f64, f64)>,
     mut session: State<Option<Session>>,
     mut map: MapController,
 ) {
     while let Some(from) = requests.recv().await {
-        let Some((destination, profile, options, stops)) = session
-            .peek()
-            .as_ref()
-            .map(|s| (s.destination.clone(), s.route.profile, s.options, s.stops.clone()))
+        let Some((destination, profile, options, stops, rental, along)) =
+            session.peek().as_ref().map(|s| {
+                (
+                    s.destination.clone(),
+                    s.route.profile,
+                    s.options,
+                    s.stops.clone(),
+                    s.route.rental.clone(),
+                    s.update.map_or(0.0, |update| update.along_m),
+                )
+            })
         else {
             continue;
         };
@@ -1103,9 +1327,28 @@ async fn reroute_task(
             .iter()
             .map(|stop| (stop.name.clone(), (stop.lat, stop.lon)))
             .collect();
-        let waypoints = Waypoints::new(from, &stops, (destination.lat, destination.lon));
-        let result = match fetch_route(profile, waypoints, options).await {
-            Ok(route) => Ok(with_danger_zones(with_speed_limits(route).await).await),
+        let to = (destination.lat, destination.lon);
+        let waypoints = Waypoints::new(from, &stops, to);
+        let fetched = match &rental {
+            // Bike-share, the bike left: walking the rest.
+            Some(rental) if along > rental.dropoff_m => {
+                fetch_route(Profile::Walk, waypoints, options).await
+            }
+            // Riding it: on to where it's left, not to another bike.
+            Some(rental) if along > rental.pickup_m => {
+                fetch_rest_of_rental(from, rental, to, options).await
+            }
+            // Walking to it: the same operator's bikes, the nearest now.
+            Some(rental) => fetch_rentals(from, to).await.map(|mut routes| {
+                let same = routes.iter().position(|route| {
+                    route.rental.as_ref().is_some_and(|other| other.operator == rental.operator)
+                });
+                routes.swap_remove(same.unwrap_or(0))
+            }),
+            None => fetch_route(profile, waypoints, options).await,
+        };
+        let result = match fetched {
+            Ok(route) => Ok(enrich(route).await),
             Err(err) => Err(err),
         };
         let mut current = session.write();
@@ -1125,7 +1368,7 @@ async fn reroute_task(
                     route.source
                 );
                 // The simulated traveller follows the new route, as a real one would.
-                location::simulate_route(route.points.clone(), simulated_speed(profile), false);
+                location::simulate_route(route.points.clone(), simulated_speed(route.profile), false);
                 draw_remaining(&mut map, &route, 0.0, None);
                 walk.route = Rc::new(route);
                 walk.progress = Progress::default();
@@ -1182,6 +1425,8 @@ fn turning(maneuver: &maneuvers::Maneuver) -> bool {
             | ManeuverKind::KeepRight
             | ManeuverKind::Merge
             | ManeuverKind::Waypoint
+            | ManeuverKind::PickUp
+            | ManeuverKind::DropOff
     )
 }
 
@@ -1214,21 +1459,65 @@ fn stretch(route: &Route, from: f64, to: f64) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Fetches the speed limits and speed camera danger zones of each route sent (a trip just
-/// started), and puts them on the trip's route if it's still that one.
+/// What a route is followed with beyond its path, each a bonus fetched when missing: driving,
+/// speed limits then camera danger zones (a zone's length goes by the road's limit where the
+/// camera list has none); cycling, what it rides on and its climbs. Each skips the other
+/// profile.
+async fn enrich(route: Route) -> Route {
+    let route = with_danger_zones(with_speed_limits(route).await).await;
+    with_climbs(with_ways(route).await).await
+}
+
+/// The map's orientation while guiding, remembered in `<data dir>/rusty_map/orientation.json`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Orientation {
+    direction_up: bool,
+}
+
+impl Orientation {
+    fn path() -> Option<std::path::PathBuf> {
+        dirs::data_dir().map(|dir| dir.join("rusty_map").join("orientation.json"))
+    }
+
+    /// As last chosen; direction up when never chosen.
+    fn load_direction_up() -> bool {
+        Self::path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            .is_none_or(|saved| saved.direction_up)
+    }
+
+    fn save(&self) {
+        let Some(path) = Self::path() else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string(self)
+            && let Err(err) = std::fs::write(&path, text)
+        {
+            log::warn!("[navigation] couldn't save the orientation: {err}");
+        }
+    }
+}
+
+/// Fetches what each route sent (a trip just started) is followed with (see [`enrich`]), and
+/// puts it on the trip's route if it's still that one.
 async fn limits_task(
     mut requests: mpsc::UnboundedReceiver<Rc<Route>>,
     mut session: State<Option<Session>>,
     reckoning: Rc<RefCell<Option<Reckoning>>>,
 ) {
     while let Some(route) = requests.recv().await {
-        if route.profile != Profile::Car {
+        if route.profile == Profile::Walk {
             continue;
         }
-        // Zones after limits: a zone's length goes by the road's limit where the list has none.
-        let with_limits = with_danger_zones(with_speed_limits((*route).clone()).await).await;
+        let with_limits = enrich((*route).clone()).await;
         if with_limits.speed_limits.len() == route.speed_limits.len()
             && with_limits.danger_zones.len() == route.danger_zones.len()
+            && with_limits.ways.len() == route.ways.len()
+            && with_limits.climbs.len() == route.climbs.len()
         {
             continue;
         }
@@ -1254,12 +1543,7 @@ async fn limits_task(
 /// instruction `next` (its index in the route's maneuvers) — none for setting off or arriving.
 fn draw_remaining(map: &mut MapController, route: &Route, along: f64, next: Option<usize>) {
     let total = *route.along.last().unwrap_or(&0.0);
-    let mut paths = vec![OverlayPath::from_lonlat(
-        &stretch(route, along, total),
-        ROUTE_COLOR,
-        6.0,
-        false,
-    )];
+    let mut paths = route_paths(route, along, 6.0);
     // Speed camera danger zones still ahead, over the route (never the cameras' own points).
     for zone in route.danger_zones.iter().filter(|zone| zone.end_m > along) {
         let from = zone.start_m.max(along);
@@ -1291,6 +1575,124 @@ fn draw_remaining(map: &mut MapController, route: &Route, along: f64, next: Opti
         paths,
         stops: Vec::new(),
     }));
+}
+
+/// How a trip went, from its fixes: shown on arrival.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TripLog {
+    /// The first fix's time.
+    pub started_at: Option<f64>,
+    /// The latest counted fix: its time, where it was `(lon, lat)`, and metres along the route
+    /// when on it.
+    last: Option<(f64, (f64, f64), Option<f64>)>,
+    pub distance_m: f64,
+    /// Time spent moving (not at lights or a café), seconds.
+    pub moving_s: f64,
+}
+
+/// Fixes closer than this are the same place (the GPS wanders a few metres standing still).
+const LOG_JITTER_M: f64 = 3.0;
+/// Further along the route than this since the last fix is a new route (a re-route starts
+/// again from 0) or a wild fix, not progress.
+const LOG_MAX_STEP_M: f64 = 200.0;
+
+impl TripLog {
+    /// A fix at `place` (`(lon, lat)`), `along` metres along the route when on it. On the
+    /// route, the distance is progress along it: fix to fix, the GPS's sideways wander would
+    /// add a third to a ride.
+    fn add(
+        &mut self,
+        place: (f64, f64),
+        along: Option<f64>,
+        now: f64,
+        speed_mps: Option<f64>,
+        profile: Profile,
+    ) {
+        self.started_at.get_or_insert(now);
+        let Some((then, last_place, last_along)) = self.last else {
+            self.last = Some((now, place, along));
+            return;
+        };
+        let progress = along
+            .zip(last_along)
+            .map(|(along, last)| along - last)
+            .filter(|step| (0.0..LOG_MAX_STEP_M).contains(step));
+        let step = progress.unwrap_or_else(|| geo::distance_m(last_place, place));
+        if step < LOG_JITTER_M {
+            // Not moved: the last place stays, so slow progress still adds up.
+            if moving(profile, speed_mps) {
+                self.moving_s += now - then;
+            }
+            self.last = Some((now, last_place, last_along.or(along)));
+            return;
+        }
+        if step < LOG_MAX_STEP_M {
+            self.distance_m += step;
+            if moving(profile, speed_mps) || step / (now - then).max(0.1) > 0.8 {
+                self.moving_s += now - then;
+            }
+        }
+        self.last = Some((now, place, along));
+    }
+
+    /// Average speed while moving, m/s.
+    pub fn moving_speed(&self) -> Option<f64> {
+        (self.moving_s >= 30.0).then(|| self.distance_m / self.moving_s)
+    }
+}
+
+/// The colour a [`Way`] is drawn and listed in: greens for cycle paths and lanes, the route's
+/// own blue for quiet roads, brown for unpaved, red for busy roads.
+pub fn way_color(way: Way) -> Color {
+    match way {
+        Way::CyclePath => Color::from_rgb(22, 140, 72),
+        Way::CycleLane => Color::from_rgb(110, 190, 70),
+        Way::Quiet => ROUTE_COLOR,
+        Way::Unpaved => Color::from_rgb(150, 100, 50),
+        Way::Busy => Color::from_rgb(220, 50, 40),
+    }
+}
+
+/// `route` from `along` metres on, as drawn: the route's blue, its stretches of [`Way`] over it
+/// (a ride's), and for bike-share, the walks to and from the bike dotted instead.
+pub(super) fn route_paths(route: &Route, along: f64, width: f32) -> Vec<OverlayPath> {
+    let total = *route.along.last().unwrap_or(&0.0);
+    let Some(rental) = &route.rental else {
+        let mut paths =
+            vec![OverlayPath::from_lonlat(&stretch(route, along, total), ROUTE_COLOR, width, false)];
+        paths.extend(way_paths(route, along, width));
+        return paths;
+    };
+    [
+        (along, rental.pickup_m, true),
+        (along.max(rental.pickup_m), rental.dropoff_m, false),
+        (along.max(rental.dropoff_m), total, true),
+    ]
+    .into_iter()
+    .filter(|(from, to, _)| to - from > 1.0)
+    .map(|(from, to, walk)| {
+        OverlayPath::from_lonlat(&stretch(route, from, to), ROUTE_COLOR, width, walk)
+    })
+    .collect()
+}
+
+/// `route` from `along` metres on, as one path per stretch of [`Way`] other than quiet roads
+/// (those are the route's blue, drawn under them). None when its ways aren't known.
+pub(super) fn way_paths(route: &Route, along: f64, width: f32) -> Vec<OverlayPath> {
+    let total = *route.along.last().unwrap_or(&0.0);
+    route
+        .ways
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, way))| *way != Way::Quiet)
+        .filter_map(|(index, (start, way))| {
+            let end = route.ways.get(index + 1).map_or(total, |(next, _)| *next).min(total);
+            let from = start.max(along);
+            (end - from > 1.0).then(|| {
+                OverlayPath::from_lonlat(&stretch(route, from, end), way_color(*way), width, false)
+            })
+        })
+        .collect()
 }
 
 /// Speed camera danger zones over the route: amber.

@@ -23,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    NavigationController, ROUTE_COLOR,
+    NavigationController, OfferRoute, ROUTE_COLOR, route_paths, way_color,
     along::{
         AlongKind, AlongPlace, Fuel, add_delays, add_fuel_brands, chargers_along, fuel_along,
         parking_near, search_places,
@@ -33,10 +33,10 @@ use super::{
         Lane, LaneDirection, ManeuverKind, distance_text, instruction_text, lane_icon,
         icon_for, maneuver_icon,
     },
-    profile_view::ElevationProfile,
+    profile_view::{ElevationProfile, grade_color},
     route::{
-        IGN_SOURCE_URL, Profile, Route, RouteOptions, RouteSource, VALHALLA_SOURCE_URL, Waypoints,
-        fetch_routes,
+        IGN_SOURCE_URL, Profile, Route, RouteOptions, RouteSource, VALHALLA_SOURCE_URL, Way,
+        Waypoints, fetch_routes, with_ways,
     },
 };
 
@@ -119,7 +119,19 @@ impl Component for RoutePreview {
                     {
                         Ok(routes) => {
                             show_on_map(&mut map, preview_overlay(&routes, 0));
-                            state.set(Load::Ready(routes));
+                            state.set(Load::Ready(routes.clone()));
+                            // A ride: then what each route rides on (shown once they're in).
+                            if profile == Profile::Bike {
+                                let mut enriched = Vec::with_capacity(routes.len());
+                                for route in routes {
+                                    enriched.push(with_ways(route).await);
+                                }
+                                if enriched.iter().any(|route| !route.ways.is_empty()) {
+                                    let chosen = *selected.peek();
+                                    show_on_map(&mut map, preview_overlay(&enriched, chosen));
+                                    state.set(Load::Ready(enriched));
+                                }
+                            }
                         }
                         Err(err) => {
                             log::warn!("[navigation] {profile:?} route failed: {err:?}");
@@ -145,6 +157,7 @@ impl Component for RoutePreview {
                 icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
                 match profile {
                     Profile::Walk => "Couldn't find a walking route",
+                    Profile::Bike if options.bike_share => "No bike-share bikes found near here",
                     Profile::Bike => "Couldn't find a cycling route",
                     Profile::Car => "Couldn't find a driving route",
                 },
@@ -198,6 +211,10 @@ impl Component for RoutePreview {
                         )
                         .into_element()
                 });
+                if profile == Profile::Bike {
+                    body.extend(daylight_line(route));
+                }
+                body.extend(way_breakdown(route));
                 // Climbs matter on foot and in the saddle; a car doesn't mind them.
                 if profile != Profile::Car {
                     body.push(
@@ -341,14 +358,16 @@ fn alternatives_row(
                         .max_lines(1)
                         .text_overflow(TextOverflow::Ellipsis),
                 )
-                .maybe_child(main_road(route).map(|road| {
-                    label()
-                        .text(format!("via {road}"))
-                        .font_size(text_size(11.0))
-                        .color(theme::text_faint())
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis)
-                        .into_element()
+                .maybe_child(rental_line(route).or_else(|| busy_line(route)).or_else(|| {
+                    main_road(route).map(|road| {
+                        label()
+                            .text(format!("via {road}"))
+                            .font_size(text_size(11.0))
+                            .color(theme::text_faint())
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .into_element()
+                    })
                 }))
                 .into_element()
         }))
@@ -364,12 +383,175 @@ fn preview_overlay(routes: &[Route], chosen: usize) -> RouteOverlay {
         .map(|(_, route)| OverlayPath::from_lonlat(&route.points, ALTERNATIVE_COLOR, 5.0, false))
         .collect();
     if let Some(route) = routes.get(chosen) {
-        paths.push(OverlayPath::from_lonlat(&route.points, ROUTE_COLOR, 5.0, false));
+        paths.extend(route_paths(route, 0.0, 5.0));
     }
     RouteOverlay {
         paths,
         stops: Vec::new(),
     }
+}
+
+/// On arrival: how far and how long it took — riding, at what average speed while moving.
+/// The destination's name is in the banner above.
+fn trip_summary(log: &super::TripLog, profile: Profile) -> String {
+    let elapsed = log.started_at.map_or(0.0, |start| now_s() - start);
+    let mut parts = vec![distance_text(log.distance_m), duration_text(elapsed as i64)];
+    if profile == Profile::Bike
+        && let Some(speed) = log.moving_speed()
+    {
+        parts.push(format!("{:.0} km/h average", speed * 3.6));
+    }
+    parts.join(" · ")
+}
+
+/// A ride's light: dark already, or the sun setting before it's over — lights on.
+fn daylight_line(route: &Route) -> Option<Element> {
+    let (lon, lat) = *route.points.first()?;
+    let now = now_s();
+    let text = match super::sun::daylight(lat, lon, now, now + route.duration_s)? {
+        super::sun::Daylight::Dark => "It's dark: lights on".to_string(),
+        super::sun::Daylight::SetsAt(at) => {
+            format!("Sunset at {}, before you arrive: take lights", clock_time(at as i64))
+        }
+    };
+    Some(
+        rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(8.0)
+            .margin((0.0f32, 2.0f32, 12.0f32, 2.0f32))
+            .child(icon(lucide::sunset(), DAYLIGHT, 16.0))
+            .child(
+                label()
+                    .text(text)
+                    .font_size(text_size(12.0))
+                    .color(theme::text()),
+            )
+            .into_element(),
+    )
+}
+
+/// The sunset line's icon: dusk orange.
+const DAYLIGHT: Color = Color::from_rgb(230, 120, 30);
+
+/// A bike-share trip's card: whose bike, and whether it goes back to a station.
+fn rental_line(route: &Route) -> Option<Element> {
+    let rental = route.rental.as_ref()?;
+    let text = if rental.to_station {
+        format!("{} · to a station", rental.bike())
+    } else {
+        rental.bike()
+    };
+    Some(
+        label()
+            .text(text)
+            .font_size(text_size(11.0))
+            .color(theme::text_faint())
+            .max_lines(1)
+            .text_overflow(TextOverflow::Ellipsis)
+            .into_element(),
+    )
+}
+
+/// A ride's card: how much of it is on busy roads — what tells safe routes apart. `None` when
+/// the ride's ways aren't known (or it isn't a ride).
+fn busy_line(route: &Route) -> Option<Element> {
+    let lengths = route.way_lengths();
+    if lengths.is_empty() {
+        return None;
+    }
+    let busy = lengths
+        .iter()
+        .find(|(way, _)| *way == Way::Busy)
+        .map_or(0.0, |(_, metres)| *metres);
+    let (text, color) = if busy < 50.0 {
+        ("No busy roads".to_string(), way_color(Way::CyclePath))
+    } else {
+        (format!("{} busy roads", distance_text(busy)), way_color(Way::Busy))
+    };
+    Some(
+        label()
+            .text(text)
+            .font_size(text_size(11.0))
+            .color(color)
+            .max_lines(1)
+            .text_overflow(TextOverflow::Ellipsis)
+            .into_element(),
+    )
+}
+
+/// A ride's ways: a bar split by what it rides on, and each way's share under it, in the
+/// colours the route is drawn in. `None` until they're known.
+fn way_breakdown(route: &Route) -> Option<Element> {
+    let lengths = route.way_lengths();
+    let total: f64 = lengths.iter().map(|(_, metres)| metres).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let bar = rect()
+        .horizontal()
+        .width(Size::fill())
+        .height(Size::px(8.0))
+        .corner_radius(4.0f32)
+        .overflow(Overflow::Clip)
+        .children(lengths.iter().map(|(way, metres)| {
+            rect()
+                .width(Size::percent((metres / total * 100.0) as f32))
+                .height(Size::fill())
+                .background(way_color(*way))
+                .into_element()
+        }));
+    // Whole percents adding up to 100: each rounded down, the rest to the largest remainders.
+    let exact: Vec<f64> = lengths.iter().map(|(_, metres)| metres / total * 100.0).collect();
+    let mut percents: Vec<u32> = exact.iter().map(|share| share.floor() as u32).collect();
+    let mut by_remainder: Vec<usize> = (0..exact.len()).collect();
+    let remainder = |index: usize| exact[index] - exact[index].floor();
+    by_remainder.sort_by(|a, b| remainder(*b).total_cmp(&remainder(*a)));
+    let short = 100u32.saturating_sub(percents.iter().sum());
+    for index in by_remainder.into_iter().take(short as usize) {
+        percents[index] += 1;
+    }
+    let rows = lengths.iter().zip(percents).map(|((way, metres), percent)| {
+        // A sliver still shows as ridden.
+        let percent = if percent == 0 { "<1".to_string() } else { percent.to_string() };
+        rect()
+            .horizontal()
+            .content(Content::flex())
+            .width(Size::fill())
+            .cross_align(Alignment::Center)
+            .spacing(8.0)
+            .child(
+                rect()
+                    .width(Size::px(10.0))
+                    .height(Size::px(10.0))
+                    .corner_radius(5.0f32)
+                    .background(way_color(*way)),
+            )
+            .child(
+                label()
+                    .width(Size::flex(1.0))
+                    .text(way.label())
+                    .font_size(text_size(12.0))
+                    .color(theme::text()),
+            )
+            .child(
+                label()
+                    .text(format!("{} · {percent} %", distance_text(*metres)))
+                    .font_size(text_size(12.0))
+                    .color(theme::text_muted()),
+            )
+            .into_element()
+    });
+    Some(
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .spacing(6.0)
+            .margin((0.0f32, 2.0f32, 14.0f32, 2.0f32))
+            .child(bar)
+            .children(rows)
+            .into_element(),
+    )
 }
 
 /// Routes not chosen, on the map.
@@ -983,7 +1165,7 @@ impl Component for NavigationBar {
         // Big enough to read at a glance and hit without looking long: the time left large, the
         // rest under it, round buttons a thumb's width.
         let (headline, detail) = if walk.arrived {
-            ("Arrived".to_string(), walk.destination.name.clone())
+            ("Arrived".to_string(), trip_summary(&walk.log, walk.route.profile))
         } else {
             (
                 duration_text(remaining_s as i64),
@@ -1154,7 +1336,7 @@ impl Component for RecenterChip {
             .spacing(6.0)
             .on_press(move |_: Event<PressEventData>| {
                 haptic(Haptic::Press);
-                nav.recenter();
+                nav.recenter(screen.insets);
             })
             .child(icon(lucide::locate_fixed(), LINK, 16.0))
             .child(
@@ -1326,19 +1508,28 @@ impl Component for RoadPill {
         } else {
             (Color::WHITE, theme::text())
         };
+        // From past the speed (and limit sign) on the left to the re-centre chip (when shown)
+        // or the edge on the right: as much room as the row has, the name centred in it.
+        let speed_width = match trip.route.profile {
+            Profile::Walk => 0.0,
+            Profile::Car if trip.speed_status().1.is_some() => SPEED_SIZE + 8.0 + LIMIT_SIZE + 8.0,
+            _ => SPEED_SIZE + 8.0,
+        };
+        let left = 12.0 + speed_width;
+        let right = 12.0 + if trip.following { 0.0 } else { RECENTER_CHIP_WIDTH + 8.0 };
         rect()
             .position(
                 Position::new_absolute()
                     .bottom(BOTTOM_BAR_CLEARANCE + screen.insets.bottom + 6.0)
-                    .left(0.),
+                    .left(left),
             )
-            .width(Size::window_percent(100.))
+            .width(screen.window_less(left + right))
             .layer(Layer::OverlayLevel(2))
             .main_align(Alignment::Center)
             .horizontal()
             .child(
                 rect()
-                    .max_width(Size::px(ROAD_PILL_MAX))
+                    .max_width(Size::fill())
                     .padding((6.0f32, 14.0f32))
                     .corner_radius(16.0f32)
                     .background(background)
@@ -1349,7 +1540,8 @@ impl Component for RoadPill {
                             .font_size(text_size(14.0))
                             .font_weight(FontWeight::BOLD)
                             .color(foreground)
-                            .max_lines(1)
+                            // A long name takes a second line before it's cut.
+                            .max_lines(2)
                             .text_overflow(TextOverflow::Ellipsis),
                     ),
             )
@@ -1357,8 +1549,160 @@ impl Component for RoadPill {
     }
 }
 
-/// The road pill's widest: clear of the speed on its left and the re-centre chip on its right.
-const ROAD_PILL_MAX: f32 = 140.0;
+/// Riding: the next notable climb (see `Climb::notable`), from [`CLIMB_AHEAD_M`] before it
+/// to its top — how steep and how long, then how far to the top — bottom-left over the
+/// speed, in its steepness colour.
+#[derive(PartialEq)]
+pub struct ClimbChip {}
+
+/// A climb shows from this far before it.
+const CLIMB_AHEAD_M: f64 = 500.0;
+
+impl Component for ClimbChip {
+    fn render(&self) -> impl IntoElement {
+        theme::use_theme();
+        let screen = use_screen();
+        let nav = use_consume::<NavigationController>();
+        let session = nav.session.read().clone();
+        let Some(trip) = session.filter(|trip| trip.route.profile == Profile::Bike && !trip.arrived)
+        else {
+            return rect().into_element();
+        };
+        let Some(along) = trip
+            .update
+            .filter(|update| update.status == super::session::Status::OnRoute)
+            .map(|update| update.along_m)
+        else {
+            return rect().into_element();
+        };
+        let climb = trip.route.climbs.iter().find(|climb| {
+            climb.notable() && climb.end_m > along && climb.start_m - along <= CLIMB_AHEAD_M
+        });
+        let Some(climb) = climb.copied() else {
+            return rect().into_element();
+        };
+        if nav.panel.read().is_some() {
+            return rect().into_element();
+        }
+        let percent = format!("{:.0} %", climb.grade() * 100.0);
+        let (title, detail) = if along < climb.start_m {
+            (
+                format!("Climb in {}", distance_text(climb.start_m - along)),
+                format!("{percent} for {}", distance_text(climb.length_m())),
+            )
+        } else {
+            (
+                format!("Top in {}", distance_text(climb.end_m - along)),
+                format!("{percent} · {:.0} m up", climb.gain_m),
+            )
+        };
+        let (background, foreground, muted) = if trip.night {
+            (BAR_NIGHT, Color::WHITE, Color::from_rgb(170, 174, 180))
+        } else {
+            (Color::WHITE, theme::text(), theme::text_muted())
+        };
+        rect()
+            .position(
+                Position::new_absolute()
+                    .bottom(BOTTOM_BAR_CLEARANCE + screen.insets.bottom + 76.0)
+                    .left(12.),
+            )
+            .layer(Layer::OverlayLevel(2))
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(8.0)
+            .padding((8.0f32, 12.0f32))
+            .corner_radius(16.0f32)
+            .background(background)
+            .shadow((0.0f32, 1.0f32, 6.0f32, 0.0f32, Color::from_argb(70, 0, 0, 0)))
+            .child(icon(lucide::mountain(), grade_color(climb.grade()), 20.0))
+            .child(
+                rect()
+                    .vertical()
+                    .child(
+                        label()
+                            .text(title)
+                            .font_size(text_size(14.0))
+                            .font_weight(FontWeight::BOLD)
+                            .color(foreground),
+                    )
+                    .child(
+                        label()
+                            .text(detail)
+                            .font_size(text_size(12.0))
+                            .color(muted),
+                    ),
+            )
+            .into_element()
+    }
+}
+
+/// A compass in a round map button: the needle points north on the map, the map turned
+/// `bearing` degrees (0 when north is up).
+pub fn compass_face(bearing: f32, size: f32, icon_size: f32) -> Element {
+    rect()
+        .width(Size::px(size))
+        .height(Size::px(size))
+        .corner_radius(size / 2.0)
+        .center()
+        .background(theme::chip())
+        .shadow((0.0f32, 1.0f32, 4.0f32, 0.0f32, Color::from_argb(60, 0, 0, 0)))
+        .child(
+            rect().rotate(-bearing).center().child(
+                // No colour override: the needle's own two fills are what make it read as a
+                // compass rather than a direction arrow.
+                SvgViewer::new(bytes::Bytes::from_static(NEEDLE_SVG))
+                    .width(Size::px(icon_size))
+                    .height(Size::px(icon_size)),
+            ),
+        )
+        .into_element()
+}
+
+/// The compass needle: a diamond, its north half red and its south half grey (a grey that
+/// reads on both the day and the night chip), pinned by a white dot.
+const NEEDLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M12 1.5 L16.5 12 L7.5 12 Z" fill="#d63028"/><path d="M12 22.5 L16.5 12 L7.5 12 Z" fill="#9aa0a6"/><circle cx="12" cy="12" r="1.6" fill="#ffffff"/></svg>"##;
+
+/// Driving and cycling: the compass, top-right under the banner — the needle shows where
+/// north is; a tap switches between the map turned to the way of travel and north up.
+#[derive(PartialEq)]
+pub struct CompassButton {}
+
+impl Component for CompassButton {
+    fn render(&self) -> impl IntoElement {
+        theme::use_theme();
+        let screen = use_screen();
+        let mut nav = use_consume::<NavigationController>();
+        let profile = nav
+            .session
+            .read()
+            .as_ref()
+            .filter(|trip| !trip.arrived)
+            .map(|trip| trip.route.profile);
+        if profile.is_none_or(|profile| profile == Profile::Walk)
+            || nav.panel.read().is_some()
+            || *nav.turn_list.read()
+        {
+            return rect().into_element();
+        }
+        let bearing = nav.map.rotation.read().map_or(0.0, |rotation| rotation.bearing);
+        let direction_up = *nav.direction_up.read();
+        rect()
+            .position(Position::new_absolute().top(screen.insets.top + 150.0).right(12.))
+            .layer(Layer::OverlayLevel(2))
+            .cursor(CursorIcon::Pointer)
+            .a11y_alt(if direction_up { "Direction up: tap for north up" } else { "North up: tap for direction up" })
+            .on_press(move |_: Event<PressEventData>| {
+                haptic(Haptic::Toggle);
+                nav.set_direction_up(!direction_up);
+            })
+            .child(compass_face(bearing, 44.0, 20.0))
+            .into_element()
+    }
+}
+
+/// The re-centre chip's width, kept clear by the road pill beside it.
+const RECENTER_CHIP_WIDTH: f32 = 130.0;
 
 /// The re-centre chip sits this far above the window's bottom edge, over the bottom bar.
 const BOTTOM_BAR_CLEARANCE: f32 = 96.0;
@@ -1384,7 +1728,10 @@ impl Component for AlongPanel {
         use_side_effect({
             let mut nav = nav.clone();
             move || {
-                let open = nav.panel.read().is_some() || *nav.picking_stop.read();
+                // A stop on offer keeps it open: its card frames the map until it's taken or left.
+                let open = nav.panel.read().is_some()
+                    || *nav.picking_stop.read()
+                    || nav.offer.read().is_some();
                 if open == *was_open.peek() {
                     return;
                 }
@@ -1392,13 +1739,16 @@ impl Component for AlongPanel {
                 if !open {
                     nav.map.remove_layer(ALONG_LAYER);
                     nav.along_places.set(Rc::new(Vec::new()));
-                    nav.end_overview();
+                    nav.end_overview(screen.insets);
                 }
             }
         });
         let kind = *nav.panel.read();
         let fuel = *nav.fuel.read();
         let picking = *nav.picking_stop.read();
+        // A stop on offer covers the list with its own card (`StopOfferCard`): the list stays,
+        // out of sight, so going back finds it as it was, not fetched again.
+        let offering = nav.offer.read().is_some();
         let session = nav.session.read().clone();
         let Some(trip) = session else {
             return rect().into_element();
@@ -1485,7 +1835,8 @@ impl Component for AlongPanel {
             rect()
                 .horizontal()
                 .spacing(6.0)
-                .margin((8.0f32, 0.0f32, 0.0f32, 0.0f32))
+                // Clear of the tabs above: closer, the two rows of chips ran together.
+                .margin((12.0f32, 0.0f32, 0.0f32, 0.0f32))
                 .children(Fuel::ALL.into_iter().map(|option| {
                     let selected = option == fuel;
                     rect()
@@ -1572,7 +1923,13 @@ impl Component for AlongPanel {
             )
         };
         rect()
-            .position(Position::new_absolute().bottom(bottom).left(8.))
+            .position(
+                Position::new_absolute()
+                    // Below the window's bottom edge: kept, not seen, not tapped.
+                    .bottom(if offering { -nav.map.viewport_size.peek().size.height - 100.0 } else { bottom })
+                    .left(8.),
+            )
+            .maybe(offering, |r| r.opacity(0.0))
             .width(screen.window_less(16.0))
             .max_height(max_height)
             .layer(Layer::OverlayLevel(2))
@@ -1596,6 +1953,200 @@ impl Component for AlongPanel {
                 position,
                 destination,
             })
+            .into_element()
+    }
+}
+
+/// The layer the trip through a stop on offer is drawn in.
+pub const OFFER_LAYER: u64 = 0x6f66_6665; // "offe"
+/// The trip through a stop on offer: apart from the route's blue.
+const OFFER_COLOR: Color = Color::from_rgb(142, 68, 173);
+/// About how tall [`StopOfferCard`] stands, for framing the map above it.
+const OFFER_CARD_HEIGHT: f32 = 190.0;
+
+/// A stop on offer (see [`NavigationController::offer_stop`]): what it is, what going by it
+/// costs (time, distance, the new arrival), the trip through it on the map framed above; Add
+/// stop takes it, Back returns to where it was picked.
+#[derive(PartialEq)]
+pub struct StopOfferCard {}
+
+impl Component for StopOfferCard {
+    fn render(&self) -> impl IntoElement {
+        theme::use_theme();
+        let screen = use_screen();
+        let nav = use_consume::<NavigationController>();
+        // On the map: the stop, and once worked out the trip through it, framed together above
+        // the card. Gone with the offer.
+        use_side_effect({
+            let mut nav = nav.clone();
+            move || {
+                let offer = nav.offer.read().clone();
+                let Some(offer) = offer else {
+                    nav.map.remove_layer(OFFER_LAYER);
+                    return;
+                };
+                let stop = (offer.stop.lon, offer.stop.lat);
+                let mut items = Vec::new();
+                let mut points = vec![stop];
+                if let OfferRoute::Ready(route) = &offer.route {
+                    items.push(MapItem::polyline_lonlat(&route.points, OFFER_COLOR, 5.0, false));
+                    points.extend(route.points.iter().step_by(4).copied());
+                }
+                items.push(MapItem::icon_lonlat(
+                    0,
+                    stop.0,
+                    stop.1,
+                    IconGlyph::Dot,
+                    0.0,
+                    OFFER_COLOR,
+                    26.0,
+                ));
+                nav.map.set_layer(MapLayer::new(OFFER_LAYER, items));
+                let insets = screen.insets;
+                let cover = BOTTOM_BAR_CLEARANCE + insets.bottom + OFFER_CARD_HEIGHT;
+                nav.frame_trip(insets, cover, &points, false);
+            }
+        });
+        let Some(offer) = nav.offer.read().clone() else {
+            return rect().into_element();
+        };
+        let session = nav.session.read().clone();
+        let Some(trip) = session else {
+            return rect().into_element();
+        };
+        // What the trip ahead takes now, to measure the detour against.
+        let (left_s, left_m) = trip.update.map_or((trip.route.duration_s, trip.route.distance_m), |update| {
+            (update.remaining_s, update.remaining_m)
+        });
+        let now = now_s() as i64;
+        let (headline, detail, color) = match &offer.route {
+            OfferRoute::Loading => (
+                if offer.destination { "Working out the way there…" } else { "Working out the detour…" }
+                    .to_string(),
+                None,
+                theme::text_muted(),
+            ),
+            OfferRoute::Failed => (
+                "Couldn't work out the detour".to_string(),
+                Some("It can still be added: the trip is re-routed through it.".to_string()),
+                theme::text_muted(),
+            ),
+            OfferRoute::Ready(route) => {
+                let extra_s = route.duration_s - left_s;
+                let extra_m = route.distance_m - left_m;
+                let sign = |value: f64| if value < 0.0 { "−" } else { "+" };
+                let time = if extra_s.abs() < 60.0 {
+                    format!("{}<1 min", sign(extra_s))
+                } else {
+                    format!("{}{}", sign(extra_s), duration_text(extra_s.abs() as i64))
+                };
+                (
+                    format!("{time} · {}{}", sign(extra_m), distance_text(extra_m.abs())),
+                    Some(format!(
+                        "Arrive {} instead of {}",
+                        clock_time(now + route.duration_s as i64),
+                        clock_time(now + left_s as i64)
+                    )),
+                    OFFER_COLOR,
+                )
+            }
+        };
+        let mut back = nav.clone();
+        let mut take = nav.clone();
+        let insets = screen.insets;
+        let button = |text: &'static str, primary: bool| {
+            rect()
+                .width(Size::flex(1.0))
+                .height(Size::px(if TOUCH { 46.0 } else { 38.0 }))
+                .corner_radius(23.0f32)
+                .background(if primary { LINK } else { theme::surface_alt() })
+                .main_align(Alignment::Center)
+                .cross_align(Alignment::Center)
+                .cursor(CursorIcon::Pointer)
+                .child(
+                    label()
+                        .text(text)
+                        .font_size(text_size(14.0))
+                        .font_weight(FontWeight::BOLD)
+                        .color(if primary { Color::WHITE } else { theme::text() }),
+                )
+        };
+        rect()
+            .position(
+                Position::new_absolute()
+                    .bottom(BOTTOM_BAR_CLEARANCE + insets.bottom)
+                    .left(8.),
+            )
+            .width(screen.window_less(16.0))
+            .layer(Layer::OverlayLevel(2))
+            .padding(14.0f32)
+            .corner_radius(16.0f32)
+            .background(theme::surface())
+            .shadow((0.0f32, 2.0f32, 12.0f32, 0.0f32, Color::from_argb(70, 0, 0, 0)))
+            .vertical()
+            .spacing(4.0)
+            .child(
+                label()
+                    .text(offer.stop.name.clone())
+                    .font_size(text_size(16.0))
+                    .font_weight(FontWeight::BOLD)
+                    .color(theme::text())
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis),
+            )
+            .maybe_child(offer.detail.clone().map(|text| {
+                label()
+                    .text(text)
+                    .font_size(text_size(12.0))
+                    .color(theme::text_muted())
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+            }))
+            .child(
+                label()
+                    .margin((8.0f32, 0.0f32, 0.0f32, 0.0f32))
+                    .text(headline)
+                    .font_size(text_size(15.0))
+                    .font_weight(FontWeight::BOLD)
+                    .color(color),
+            )
+            .maybe_child(detail.map(|text| {
+                label().text(text).font_size(text_size(13.0)).color(theme::text_muted())
+            }))
+            .child(
+                rect()
+                    .horizontal()
+                    .content(Content::flex())
+                    .width(Size::fill())
+                    .spacing(10.0)
+                    .margin((12.0f32, 0.0f32, 0.0f32, 0.0f32))
+                    .child(button("Back", false).on_press(move |_: Event<PressEventData>| {
+                        haptic(Haptic::Press);
+                        back.decline_offer();
+                        // The map back on what was shown: the list's places along the trip,
+                        // or the whole trip to pick on.
+                        let picking = *back.picking_stop.peek();
+                        let places: Vec<(f64, f64)> = if picking {
+                            Vec::new()
+                        } else {
+                            back.along_places.peek().iter().map(|place| (place.lon, place.lat)).collect()
+                        };
+                        let height = back.map.viewport_size.peek().size.height;
+                        let cover = if picking {
+                            insets.bottom + BOTTOM_BAR_CLEARANCE
+                        } else {
+                            BOTTOM_BAR_CLEARANCE + insets.bottom + height * 0.5
+                        };
+                        back.frame_trip(insets, cover, &places, true);
+                    }))
+                    .child(
+                        button(if offer.destination { "Go there" } else { "Add stop" }, true)
+                            .on_press(move |_: Event<PressEventData>| {
+                                haptic(Haptic::Toggle);
+                                take.accept_offer();
+                            }),
+                    ),
+            )
             .into_element()
     }
 }
@@ -1697,7 +2248,8 @@ impl Component for AlongList {
                     .collect();
                 nav.map.set_layer(MapLayer::new(ALONG_LAYER, items));
                 nav.along_places.set(Rc::new(places.iter().take(20).cloned().collect()));
-                if places.is_empty() {
+                // Refreshed under a stop on offer: the map stays on the offer.
+                if places.is_empty() || nav.offer.peek().is_some() {
                     return;
                 }
                 let points: Vec<(f64, f64)> =
@@ -1800,7 +2352,7 @@ impl Component for AlongList {
             .width(Size::fill())
             .height(Size::auto())
             .max_height(Size::window_percent(if self.keyboard_up { 18. } else { 34. }))
-            .margin((8.0f32, 0.0f32, 0.0f32, 0.0f32))
+            .margin((12.0f32, 0.0f32, 0.0f32, 0.0f32))
             .direction(Direction::vertical())
             .children(body)
             .maybe_child(source.map(|(text, url)| {
@@ -1852,6 +2404,7 @@ fn along_row(place: &AlongPlace, kind: AlongKind, cheapest: f64, mut nav: Naviga
         AlongKind::Place | AlongKind::Parking => Some(place.detail.clone()).filter(|detail| !detail.is_empty()),
     };
     let best = place.price.is_some_and(|price| price <= cheapest);
+    let offer_detail = address.clone().or_else(|| Some(place.detail.clone()).filter(|d| !d.is_empty()));
     let endpoint = Endpoint {
         name: title.clone(),
         lat: place.lat,
@@ -1873,10 +2426,7 @@ fn along_row(place: &AlongPlace, kind: AlongKind, cheapest: f64, mut nav: Naviga
         .cursor(CursorIcon::Pointer)
         .on_press(move |_: Event<PressEventData>| {
             haptic(Haptic::Select);
-            match kind {
-                AlongKind::Parking => nav.set_destination(endpoint.clone()),
-                _ => nav.add_stop(endpoint.clone()),
-            }
+            nav.offer_stop(endpoint.clone(), offer_detail.clone(), kind == AlongKind::Parking);
         })
         .child(
             rect()

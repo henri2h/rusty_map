@@ -23,6 +23,33 @@ pub fn elevation(lat: f64, lon: f64, unix_s: f64) -> f64 {
         .to_degrees()
 }
 
+/// Sunset and sunrise: the sun's upper edge on the horizon, refraction included.
+const SUNSET_DEG: f64 = -0.833;
+
+/// Light for a ride from `from_s` to `to_s` at `(lat, lon)`: dark already when it starts, or
+/// the time the sun sets on the way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Daylight {
+    Dark,
+    SetsAt(f64),
+}
+
+/// See [`Daylight`]; `None` when it's light the whole way.
+pub fn daylight(lat: f64, lon: f64, from_s: f64, to_s: f64) -> Option<Daylight> {
+    if elevation(lat, lon, from_s) < SUNSET_DEG {
+        return Some(Daylight::Dark);
+    }
+    // A minute at a time: the sun moves about a quarter of a degree in one.
+    let mut at = from_s;
+    while at < to_s {
+        at = (at + 60.0).min(to_s);
+        if elevation(lat, lon, at) < SUNSET_DEG {
+            return Some(Daylight::SetsAt(at));
+        }
+    }
+    None
+}
+
 /// The sun this far below the horizon is night for the map: a little after sunset, once the
 /// light has gone enough for a bright screen to glare.
 const NIGHT_BELOW_DEG: f64 = -2.0;

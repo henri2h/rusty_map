@@ -48,8 +48,9 @@ pub struct Leg {
 }
 
 impl Leg {
+    /// On foot or on your own bike: no vehicle to catch.
     pub fn is_walk(&self) -> bool {
-        self.mode == Mode::Walk
+        matches!(self.mode, Mode::Walk | Mode::Bike)
     }
 }
 
@@ -105,13 +106,19 @@ pub async fn fetch_trip(trip_id: String) -> Result<Leg, FetchError> {
 
 /// Public-transport itineraries from `from` to `to` (`(lat, lon)`), leaving or arriving as
 /// `when` says. The journey's own ends are labeled `from_name`/`to_name`.
+///
+/// `with_bike`: riding to the first stop and from the last, on vehicles that take bikes. Many
+/// feeds don't say which do (Paris' and Alsace's trains don't): with none known to, the
+/// journeys come without that filter, and the second value says so — the rider should check
+/// before boarding.
 pub async fn plan(
     from: (f64, f64),
     to: (f64, f64),
     from_name: String,
     to_name: String,
     when: When,
-) -> Result<Vec<Itinerary>, FetchError> {
+    with_bike: bool,
+) -> Result<(Vec<Itinerary>, bool), FetchError> {
     on_background(async move {
         let mut query = vec![
             ("fromPlace", format!("{},{}", from.0, from.1)),
@@ -119,7 +126,24 @@ pub async fn plan(
             ("detailedLegs", "true".into()),
         ];
         query.extend(when.query());
-        let response: PlanJson = get_json("/v6/plan", &query).await?;
+        if with_bike {
+            query.push(("preTransitModes", "BIKE".into()));
+            query.push(("postTransitModes", "BIKE".into()));
+        }
+        let mut unconfirmed = false;
+        let response: PlanJson = if with_bike {
+            let mut strict = query.clone();
+            strict.push(("requireBikeTransport", "true".into()));
+            let response: PlanJson = get_json("/v6/plan", &strict).await?;
+            if response.itineraries.is_empty() {
+                unconfirmed = true;
+                get_json("/v6/plan", &query).await?
+            } else {
+                response
+            }
+        } else {
+            get_json("/v6/plan", &query).await?
+        };
         let mut itineraries: Vec<Itinerary> = response
             .itineraries
             .into_iter()
@@ -136,7 +160,7 @@ pub async fn plan(
                 }
             }
         }
-        Ok(itineraries)
+        Ok((itineraries, unconfirmed))
     })
     .await
 }

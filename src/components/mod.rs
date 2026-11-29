@@ -11,4 +11,5 @@ pub mod search;
 pub mod sheet;
 pub mod theme;
 pub mod transit;
+pub mod trips;
 mod wikipedia;

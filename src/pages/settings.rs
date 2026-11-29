@@ -1,6 +1,9 @@
-//! The settings page: about the app, and the credits for every data source it shows — the
-//! attribution their licences ask for, in one place, beyond the map's own corner credit.
+//! The settings page: the map's theme, trip recording and the trips recorded, about the app,
+//! and the credits for every data source it shows — the attribution their licences ask for, in
+//! one place, beyond the map's own corner credit.
 //! Drawn over the map inside `HomePage`, like the favorites page.
+
+use std::rc::Rc;
 
 use crate::components::theme;
 use bytes::Bytes;
@@ -9,10 +12,13 @@ use freya::{icons::lucide, prelude::*};
 use crate::{
     components::{
         charging,
+        navigation::maneuvers::distance_text,
         theme::MapTheme,
-        transit,
+        transit::{self, duration_text},
+        trips::{ShownTrip, TripShown},
     },
     mobile::{Haptic, TOUCH, haptic, is_back, tap_padding, text_size, use_screen},
+    recording::{self, Trip},
 };
 
 const ACCENT: Color = Color::from_rgb(26, 115, 232);
@@ -87,6 +93,11 @@ const SOURCES: &[Source] = &[
     },
 ];
 
+/// Whether the settings page is open, provided by the home page for the search box's settings
+/// button to open it.
+#[derive(Clone, Copy)]
+pub struct SettingsOpen(pub State<bool>);
+
 #[derive(PartialEq)]
 pub struct SettingsPage {
     pub open: State<bool>,
@@ -99,9 +110,25 @@ impl Component for SettingsPage {
         let insets = use_screen().insets;
         let theme = use_consume::<State<MapTheme>>();
         let mut open = self.open;
+        // Read from their files again as they change — only while the page is open: recording,
+        // that's every point kept.
+        let changes = recording::use_changes();
+        let trips = use_memo(move || {
+            changes.read();
+            if *open.read() {
+                Rc::new(recording::trips())
+            } else {
+                Rc::new(Vec::new())
+            }
+        });
+        let shown = use_consume::<ShownTrip>();
+        // The trip whose delete was tapped once: a second tap deletes it.
+        let deleting = use_state(|| None::<i64>);
         if !*open.read() {
             return rect().into_element();
         }
+        // Started or stopped: the button flips even before the trip has a point to list.
+        changes.read();
 
         let mut column: Vec<Element> = vec![
             section_title(lucide::map(), "Map"),
@@ -119,6 +146,8 @@ impl Component for SettingsPage {
                     .into_element(),
                 theme_picker(theme),
             ]),
+            section_title(lucide::route(), "Trips"),
+            card(trips_card(&trips.read(), shown, open, deleting)),
             section_title(lucide::info(), "About"),
             card(vec![
                 label()
@@ -260,6 +289,202 @@ fn source_row(source: &Source) -> Element {
                 })),
         )
         .child(icon(lucide::external_link(), theme::text_muted(), 16.0))
+        .into_element()
+}
+
+/// Start (or stop) recording a trip, then the trips recorded, newest first.
+fn trips_card(
+    trips: &[Trip],
+    shown: ShownTrip,
+    open: State<bool>,
+    deleting: State<Option<i64>>,
+) -> Vec<Element> {
+    let mut rows = vec![
+        rect()
+            .horizontal()
+            .content(Content::flex())
+            .width(Size::fill())
+            .cross_align(Alignment::Center)
+            .spacing(12.0)
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::flex(1.0))
+                    .spacing(2.0)
+                    .child(
+                        label()
+                            .text("Record a trip")
+                            .font_size(text_size(15.0))
+                            .font_weight(FontWeight::BOLD)
+                            .color(theme::text()),
+                    )
+                    .child(
+                        label()
+                            .text(
+                                "Keeps where you go, in the background too, until you stop it \
+                                 (here, or from the map).",
+                            )
+                            .font_size(text_size(13.0))
+                            .color(theme::text_muted()),
+                    ),
+            )
+            .child(record_button())
+            .into_element(),
+    ];
+    if trips.is_empty() {
+        rows.push(
+            label()
+                .margin((8.0f32, 0.0f32, 0.0f32, 0.0f32))
+                .text("No trips recorded yet.")
+                .font_size(text_size(13.0))
+                .color(theme::text_muted())
+                .into_element(),
+        );
+    }
+    for (index, trip) in trips.iter().take(30).enumerate() {
+        let ongoing = trip.under_way();
+        rows.push(
+            rect()
+                .width(Size::fill())
+                .height(Size::px(1.0))
+                .margin((if index == 0 { 8.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32, 0.0f32))
+                .background(theme::divider())
+                .into_element(),
+        );
+        rows.push(trip_row(trip.clone(), ongoing, shown, open, deleting));
+    }
+    rows
+}
+
+/// Start recording a trip, or stop the one under way.
+fn record_button() -> Element {
+    let recording = recording::recording();
+    let (text, background, svg) = if recording {
+        ("Stop", Color::from_rgb(217, 48, 37), lucide::square())
+    } else {
+        ("Start", ACCENT, lucide::circle())
+    };
+    rect()
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(6.0)
+        .padding((tap_padding(8.0), 14.0))
+        .corner_radius(18.0f32)
+        .background(background)
+        .cursor(CursorIcon::Pointer)
+        .on_press(move |_: Event<PressEventData>| {
+            haptic(Haptic::Toggle);
+            if recording {
+                recording::stop();
+            } else {
+                recording::start();
+            }
+        })
+        .child(icon(svg, Color::WHITE, 14.0))
+        .child(
+            label()
+                .text(text)
+                .font_size(text_size(14.0))
+                .font_weight(FontWeight::BOLD)
+                .color(Color::WHITE),
+        )
+        .into_element()
+}
+
+/// One trip: when, how far and how long; a tap shows it on the map. Share sends it as GPX;
+/// delete asks for a second tap.
+fn trip_row(
+    trip: Trip,
+    ongoing: bool,
+    ShownTrip(mut shown): ShownTrip,
+    mut open: State<bool>,
+    mut deleting: State<Option<i64>>,
+) -> Element {
+    let title = trip.title();
+    let elapsed = trip.end - trip.start;
+    let mut detail = format!(
+        "{} · {}",
+        distance_text(trip.distance_m),
+        if elapsed < 60 { "<1 min".to_string() } else { duration_text(elapsed) }
+    );
+    if ongoing {
+        detail.push_str(" · recording");
+    }
+    let confirming = *deleting.read() == Some(trip.start);
+    let button = |svg: Bytes, color: Color, alt: &'static str| {
+        rect()
+            .padding(tap_padding(8.0))
+            .cursor(CursorIcon::Pointer)
+            .a11y_alt(alt)
+            .child(icon(svg, color, 18.0))
+    };
+    let (share, remove) = (trip.clone(), trip.clone());
+    rect()
+        .horizontal()
+        .content(Content::flex())
+        .width(Size::fill())
+        .cross_align(Alignment::Center)
+        .spacing(4.0)
+        .padding((tap_padding(6.0), 0.0))
+        .child(
+            rect()
+                .vertical()
+                .width(Size::flex(1.0))
+                .spacing(2.0)
+                .cursor(CursorIcon::Pointer)
+                .on_press({
+                    let title = title.clone();
+                    move |_: Event<PressEventData>| {
+                        haptic(Haptic::Select);
+                        shown.set(Some(TripShown {
+                            title: title.clone(),
+                            line: Rc::new(trip.line()),
+                        }));
+                        open.set(false);
+                    }
+                })
+                .child(
+                    label()
+                        .text(title)
+                        .font_size(text_size(14.0))
+                        .font_weight(FontWeight::BOLD)
+                        .color(theme::text()),
+                )
+                .child(
+                    label()
+                        .text(detail)
+                        .font_size(text_size(12.0))
+                        .color(if ongoing { ACCENT } else { theme::text_muted() }),
+                ),
+        )
+        .child(
+            button(lucide::share_2(), theme::text_muted(), "Share as GPX").on_press(
+                move |_: Event<PressEventData>| {
+                    haptic(Haptic::Press);
+                    if let Some(path) = share.share()
+                        && !cfg!(target_os = "android")
+                    {
+                        log::info!("[recording] saved {}", path.display());
+                    }
+                },
+            ),
+        )
+        .child(
+            button(
+                lucide::trash_2(),
+                if confirming { Color::from_rgb(217, 48, 37) } else { theme::text_muted() },
+                if confirming { "Tap again to delete" } else { "Delete" },
+            )
+            .on_press(move |_: Event<PressEventData>| {
+                haptic(Haptic::Press);
+                if confirming {
+                    remove.delete();
+                    deleting.set(None);
+                } else {
+                    deleting.set(Some(remove.start));
+                }
+            }),
+        )
         .into_element()
 }
 

@@ -11,9 +11,12 @@ use mvt_reader::feature::Value;
 
 use crate::util::renderer::Properties;
 
+pub mod bike;
+pub mod boundaries;
 pub mod default;
 pub mod parser;
 pub mod transit;
+pub mod ways;
 
 #[derive(Clone)]
 pub struct StyleSpec {

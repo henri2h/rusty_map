@@ -52,6 +52,12 @@ pub enum ManeuverKind {
     Merge,
     /// At a stop on the way (`Maneuver::street` names it): the trip goes on from there.
     Waypoint,
+    /// Bike-share: where the bike is picked up (`Maneuver::street` says which, e.g. "Vélib'
+    /// e-bike at Arcole") — walking there, riding on.
+    PickUp,
+    /// Bike-share: where it's left (`Maneuver::street` names the station, when it must go back
+    /// to one) — walking on from there.
+    DropOff,
     /// Leaving a roundabout, as routers report it: never an instruction of its own — it marks
     /// the [`ManeuverKind::Roundabout`]'s exit (see [`Maneuver::exit_at`]).
     RoundaboutExit,
@@ -499,6 +505,14 @@ pub fn instruction_text(maneuver: &Maneuver, destination: &str) -> String {
             Some(stop) => format!("Arrive at {stop}"),
             None => "Arrive at your stop".to_string(),
         },
+        ManeuverKind::PickUp => match &maneuver.street {
+            Some(bike) => format!("Pick up a {bike}"),
+            None => "Pick up the bike".to_string(),
+        },
+        ManeuverKind::DropOff => match &maneuver.street {
+            Some(station) => format!("Leave the bike at {station}"),
+            None => "Leave the bike".to_string(),
+        },
         ManeuverKind::Arrive if destination.is_empty() => "Arrive".to_string(),
         ManeuverKind::Arrive => format!("Arrive at {destination}"),
     }
@@ -597,6 +611,8 @@ pub fn maneuver_icon(kind: ManeuverKind) -> Bytes {
         }
         ManeuverKind::Merge => lucide::merge(),
         ManeuverKind::Waypoint => lucide::map_pin(),
+        ManeuverKind::PickUp => lucide::bike(),
+        ManeuverKind::DropOff => lucide::lock(),
         ManeuverKind::RoundaboutExit => lucide::rotate_ccw(),
         ManeuverKind::Arrive => lucide::flag(),
     }

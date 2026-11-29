@@ -7,7 +7,10 @@ use map_component::{
     util::viewport::{Viewport, lonlat_to_world, world_to_lonlat},
 };
 
-use super::{favorites::FavoritesPage, settings::SettingsPage};
+use super::{
+    favorites::FavoritesPage,
+    settings::{SettingsOpen, SettingsPage},
+};
 
 use crate::{
     location::{self, Reading},
@@ -18,19 +21,21 @@ use crate::components::{
     charging::{ChargerLayer, Chargers},
     fuel::{FUEL_LAYER, FuelLayer, FuelStations},
     favorites::Favorites,
-    layers::{LayersButton, LayersModal, MapLayer},
+    layers::{BikeLegend, LayersButton, LayersModal, MapLayer},
     map_view::use_remembered_view,
     navigation::{
         NavigationController,
         along::AlongKind,
         ui::{
             ALONG_LAYER, AlongPanel, NavigationBanner, NavigationBar, ParkingChip, RecenterChip,
-            RoadPill, SpeedPanel, TurnList,
+            StopOfferCard,
+            ClimbChip, CompassButton, RoadPill, SpeedPanel, TurnList, compass_face,
         },
     },
     place::PlaceController,
     search::{SearchController, SearchPanel, pick_result},
     transit::{Endpoint, Field, TransitController},
+    trips::{RecordingChip, ShownTrip, TripOnMap, TripShown},
 };
 
 #[derive(PartialEq)]
@@ -65,12 +70,29 @@ impl Component for HomePage {
         use_provide_screen(controller.viewport_size);
         let layers_open = use_state(|| false);
         let settings_open = use_state(|| false);
+        // The search box's settings button opens it.
+        use_provide_context(move || SettingsOpen(settings_open));
+        // A recorded trip picked in Settings, drawn on the map.
+        let shown_trip = use_state(|| None::<TripShown>);
+        use_provide_context(move || ShownTrip(shown_trip));
+        // Trip recording left on at the last launch goes on.
+        use_hook(crate::recording::resume);
+        let bikes_on = controller.bikes;
+        let location_mode = use_state(|| LocationMode::Off);
+        // Browsing: the map turned with the phone (see `MapCompass`).
+        let heading_up = use_state(|| false);
         let layers = vec![
             MapLayer {
                 name: "Transport",
                 icon: lucide::train_front(),
                 color: Color::from_rgb(30, 91, 216),
                 enabled: controller.transit,
+            },
+            MapLayer {
+                name: "Bikes",
+                icon: lucide::bike(),
+                color: Color::from_rgb(30, 150, 75),
+                enabled: controller.bikes,
             },
             MapLayer {
                 name: "Chargers",
@@ -136,9 +158,9 @@ impl Component for HomePage {
                             places.select_tap(tap, platform.clone());
                         }
                     })
-                    // A click on empty map closes whatever the drawer shows, or, when it shows
-                    // nothing, drops a pin there with its coordinates and address. A right-click
-                    // always drops the pin.
+                    // A tap on empty map closes whatever the drawer shows; a long press (or a
+                    // right-click) drops a pin there with its coordinates and address. A stray
+                    // tap on the map no longer opens a sheet about nowhere in particular.
                     // A fuel station of its layer: its prices in the drawer.
                     .on_item_tapped({
                         let mut places = places.clone();
@@ -157,11 +179,14 @@ impl Component for HomePage {
                                         lat: place.lat,
                                         lon: place.lon,
                                     };
-                                    if *nav.panel.peek() == Some(AlongKind::Parking) {
-                                        nav.set_destination(stop);
-                                    } else {
-                                        nav.add_stop(stop);
-                                    }
+                                    // Under its brand, the station's own name says where it is.
+                                    let detail = place
+                                        .brand
+                                        .as_ref()
+                                        .map(|_| place.name.clone())
+                                        .or_else(|| Some(place.detail.clone()).filter(|d| !d.is_empty()));
+                                    let parking = *nav.panel.peek() == Some(AlongKind::Parking);
+                                    nav.offer_stop(stop, detail, parking);
                                 }
                                 return;
                             }
@@ -243,11 +268,15 @@ impl Component for HomePage {
                             let mut nav = navigation_for_taps.clone();
                             if *nav.picking_stop.peek() {
                                 haptic(Haptic::Select);
-                                nav.add_stop(Endpoint {
-                                    name: "Stop on the map".to_string(),
-                                    lat: tap.lat,
-                                    lon: tap.lon,
-                                });
+                                nav.offer_stop(
+                                    Endpoint {
+                                        name: "Stop on the map".to_string(),
+                                        lat: tap.lat,
+                                        lon: tap.lon,
+                                    },
+                                    None,
+                                    false,
+                                );
                                 return;
                             }
                             if *transit.planner_open.peek() {
@@ -257,12 +286,9 @@ impl Component for HomePage {
                                 }
                                 return;
                             }
-                            let showing = places.selected_place.peek().is_some()
-                                || transit.view.peek().is_some()
-                                || !search.results.peek().is_empty();
                             transit.close_view();
                             search.reset(String::new());
-                            if tap.secondary || !showing {
+                            if tap.secondary {
                                 haptic(Haptic::Select);
                                 places.select_point(
                                     tap.lat,
@@ -314,6 +340,15 @@ impl Component for HomePage {
             .maybe_child((location::AVAILABLE && !navigating).then(|| {
                 LocationButton {
                     map: controller.clone(),
+                    mode: location_mode,
+                    heading_up,
+                }
+                .into_element()
+            }))
+            .maybe_child((!navigating).then(|| {
+                MapCompass {
+                    map: controller.clone(),
+                    heading_up,
                 }
                 .into_element()
             }))
@@ -354,24 +389,26 @@ impl Component for HomePage {
             .child(NavigationBar {})
             .child(SpeedPanel {})
             .child(RoadPill {})
+            .child(ClimbChip {})
+            .child(CompassButton {})
             .child(RecenterChip {})
             .child(ParkingChip {})
             .child(AlongPanel {})
+            .child(StopOfferCard {})
+            .child(TripOnMap {
+                map: controller.clone(),
+            })
+            .child(RecordingChip {})
             .child(TurnList {})
             .child(FavoritesPage {
                 map: controller,
                 places,
                 search,
             })
-            .maybe_child((!navigating).then(|| {
-                SettingsButton {
-                    open: settings_open,
-                }
-                .into_element()
-            }))
             .child(SettingsPage {
                 open: settings_open,
             })
+            .maybe_child((!navigating).then(|| BikeLegend { enabled: bikes_on }.into_element()))
             .child(LayersModal {
                 layers,
                 open: layers_open,
@@ -498,16 +535,20 @@ impl Component for ScaleBar {
         let (metres, width) = scale_step(metres_per_px);
 
         rect()
-            .position(Position::new_absolute().bottom(0.).left(0.))
+            // A small pill floating above the Android navigation bar, not a slab under it.
+            .position(
+                Position::new_absolute()
+                    .bottom(BOTTOM_CHIP_GAP + screen.insets.bottom)
+                    .left(BOTTOM_CHIP_GAP),
+            )
             .layer(Layer::Overlay)
-            // Above the Android navigation bar.
-            .padding((2.0, 8.0, 4.0 + screen.insets.bottom, 8.0))
-            .corner_radius((0.0f32, 6.0f32, 0.0f32, 0.0f32))
-            .background(theme::chip())
+            .padding((1.0, 6.0, 3.0, 6.0))
+            .corner_radius(BOTTOM_CHIP_RADIUS)
+            .background(bottom_chip())
             .child(
                 label()
                     .text(distance_label(metres))
-                    .font_size(11.0)
+                    .font_size(10.0)
                     .color(theme::text_muted()),
             )
             .child(
@@ -562,7 +603,7 @@ impl Component for Attribution {
         let link = |text: &'static str, url: &'static str| {
             label()
                 .text(text)
-                .font_size(11.0)
+                .font_size(10.0)
                 .color(theme::text_muted())
                 .cursor(CursorIcon::Pointer)
                 .on_press(move |_: Event<PressEventData>| crate::mobile::open_url(url))
@@ -570,71 +611,36 @@ impl Component for Attribution {
 
         let screen = use_screen();
         rect()
-            .position(Position::new_absolute().bottom(0.).right(0.))
-            .layer(Layer::Overlay)
-            .horizontal()
-            .spacing(8.0)
-            // Above the Android navigation bar.
-            .padding((2.0, 8.0, 2.0 + screen.insets.bottom, 8.0))
-            .corner_radius((6.0f32, 0.0f32, 0.0f32, 0.0f32))
-            .background(theme::chip())
-            .child(link("© OpenMapTiles", "https://openmaptiles.org/"))
-            .child(link(
-                "© OpenStreetMap contributors",
-                "https://www.openstreetmap.org/copyright",
-            ))
-    }
-}
-
-/// Map control opening the settings page (about, data attribution), under Favorites.
-#[derive(PartialEq)]
-struct SettingsButton {
-    open: State<bool>,
-}
-
-impl Component for SettingsButton {
-    fn render(&self) -> impl IntoElement {
-        theme::use_theme();
-        let screen = use_screen();
-        let mut open = self.open;
-        rect()
             .position(
                 Position::new_absolute()
-                    .top(12. + 2.0 * MAP_BUTTON_STEP + screen.controls_top())
-                    .right(12.),
+                    .bottom(BOTTOM_CHIP_GAP + screen.insets.bottom)
+                    .right(BOTTOM_CHIP_GAP),
             )
             .layer(Layer::Overlay)
-            .width(Size::px(MAP_BUTTON))
-            .height(Size::px(MAP_BUTTON))
-            .corner_radius(MAP_BUTTON / 2.0)
-            .center()
-            .background(theme::chip())
-            .shadow((
-                0.0f32,
-                1.0f32,
-                4.0f32,
-                0.0f32,
-                Color::from_argb(60, 0, 0, 0),
-            ))
-            .cursor(CursorIcon::Pointer)
             .horizontal()
-            .cross_align(Alignment::Center)
             .spacing(6.0)
-            .on_press(move |_: Event<PressEventData>| {
-                haptic(Haptic::Press);
-                open.set(true);
-            })
-            .a11y_alt("Settings")
-            .child(
-                SvgViewer::new(lucide::settings())
-                    .width(Size::px(MAP_ICON))
-                    .height(Size::px(MAP_ICON))
-                    .color(theme::text_muted()),
-            )
+            .padding((2.0, 6.0))
+            .corner_radius(BOTTOM_CHIP_RADIUS)
+            .background(bottom_chip())
+            .child(link("© OpenMapTiles", "https://openmaptiles.org/"))
+            // "© OpenStreetMap" is the short form the OSMF attribution guidelines accept; the
+            // full "contributors" line is on the settings page.
+            .child(link("© OpenStreetMap", "https://www.openstreetmap.org/copyright"))
     }
 }
 
-/// The map's round buttons down the right edge (layers, favorites, settings): their size, the
+/// The scale bar's and the attribution's distance from the map's bottom corners (above the
+/// navigation bar), and their corners' radius.
+const BOTTOM_CHIP_GAP: f32 = 6.0;
+const BOTTOM_CHIP_RADIUS: f32 = 6.0;
+
+/// Behind the scale bar and the attribution: lighter than the buttons' [`theme::chip`], so these
+/// fine-print labels don't read as controls.
+fn bottom_chip() -> Color {
+    theme::chip().with_a(200)
+}
+
+/// The map's round buttons down the right edge (layers, favorites, compass): their size, the
 /// distance from one's top to the next's, and their icons' size.
 pub const MAP_BUTTON: f32 = if crate::mobile::TOUCH { 46.0 } else { 38.0 };
 pub const MAP_BUTTON_STEP: f32 = MAP_BUTTON + 10.0;
@@ -703,7 +709,7 @@ impl Component for FavoritesButton {
 /// What the location control does: nothing yet, keep the map centred on the device, or only
 /// show the device's dot (after the user panned away while following).
 #[derive(Clone, Copy, PartialEq)]
-enum LocationMode {
+pub enum LocationMode {
     Off,
     Follow,
     Show,
@@ -716,18 +722,24 @@ const FOLLOW_ZOOM: f32 = 16.0;
 const FOLLOW_ZOOM_STEP: f32 = 2.0;
 
 /// Map control showing the device's position, bottom-right. A tap centres the map on it and
-/// follows it; a double tap also zooms in. Panning the map stops following but keeps the dot.
-/// Location stays on once started (`MainActivity` pauses it while the app is in the background).
+/// follows it; another tap while following switches north up ↔ the way the phone faces (as
+/// the compass does, see [`MapCompass`]). A double tap also zooms in. Panning the map stops
+/// following but keeps the dot. Location stays on once started (`MainActivity` pauses it while
+/// the app is in the background).
 #[derive(PartialEq)]
 struct LocationButton {
     map: MapController,
+    mode: State<LocationMode>,
+    /// The map turned with the phone (shared with [`MapCompass`]).
+    heading_up: State<bool>,
 }
 
 impl Component for LocationButton {
     fn render(&self) -> impl IntoElement {
         theme::use_theme();
         let screen = use_screen();
-        let mut mode = use_state(|| LocationMode::Off);
+        let mut mode = self.mode;
+        let mut heading_up = self.heading_up;
         // Where the last recentre left the map; `None` until the first one since following
         // started.
         let mut followed_to = use_state(|| None::<CursorPoint>);
@@ -739,6 +751,9 @@ impl Component for LocationButton {
 
         let (svg, color) = match current {
             LocationMode::Off => (lucide::locate(), theme::text_muted()),
+            LocationMode::Follow if *heading_up.read() => {
+                (lucide::compass(), Color::from_rgb(26, 115, 232))
+            }
             LocationMode::Follow => (lucide::locate_fixed(), Color::from_rgb(26, 115, 232)),
             LocationMode::Show => (lucide::locate(), Color::from_rgb(26, 115, 232)),
         };
@@ -747,14 +762,15 @@ impl Component for LocationButton {
         rect()
             .position(
                 Position::new_absolute()
-                    .bottom(32. + screen.insets.bottom)
+                    .bottom(36. + screen.insets.bottom)
                     .right(12.),
             )
             .layer(Layer::Overlay)
-            .width(Size::px(44.))
-            .height(Size::px(44.))
+            // The same round button as the controls down the right edge.
+            .width(Size::px(MAP_BUTTON))
+            .height(Size::px(MAP_BUTTON))
             .center()
-            .corner_radius(22.0f32)
+            .corner_radius(MAP_BUTTON / 2.0)
             .background(theme::chip())
             .shadow((
                 0.0f32,
@@ -776,6 +792,11 @@ impl Component for LocationButton {
                 if current == LocationMode::Off {
                     location::set_tracking(true);
                 }
+                // Following already (and a single tap): north up ↔ turned with the phone.
+                if current == LocationMode::Follow && !double {
+                    let on = !*heading_up.peek();
+                    set_heading_up(&mut map, &mut heading_up, on);
+                }
                 mode.set(LocationMode::Follow);
                 match *reading.peek() {
                     Reading::Fix(fix) => {
@@ -789,8 +810,8 @@ impl Component for LocationButton {
             })
             .child(
                 SvgViewer::new(svg)
-                    .width(Size::px(20.))
-                    .height(Size::px(20.))
+                    .width(Size::px(MAP_ICON))
+                    .height(Size::px(MAP_ICON))
                     .color(color),
             )
     }
@@ -807,6 +828,9 @@ fn use_location_reading(
 ) -> State<Reading> {
     let reading = location::use_reading();
     let screen = use_consume::<Memo<Screen>>();
+    // Where the map opened, until the first fix: if it is still there then, the app centres on
+    // the fix as if the control had been tapped; once the user has moved the map it only shows.
+    let mut opened_at = use_state(|| Some(*map.center.peek()));
     use_side_effect(move || match *reading.read() {
         Reading::Fix(fix) => {
             map.set_user_location(Some(UserLocation::from_lonlat(
@@ -815,7 +839,27 @@ fn use_location_reading(
                 fix.accuracy_m,
                 fix.bearing,
             )));
-            if *mode.peek() != LocationMode::Follow {
+            let mut following = *mode.peek();
+            // Located at start (see `MainActivity.onCreate`): follow the dot from where the map
+            // opened, else the control only shows it is there.
+            if following == LocationMode::Off {
+                let untouched = opened_at
+                    .peek()
+                    .is_some_and(|at| *map.center.peek() == at);
+                opened_at.set(None);
+                if !untouched {
+                    mode.set(LocationMode::Show);
+                    return;
+                }
+                following = LocationMode::Follow;
+                mode.set(following);
+                // The map opens far out: come down to the streets around the dot.
+                if *map.zoom.peek() < FOLLOW_ZOOM {
+                    zoom_on_fix.set(true);
+                }
+            }
+            opened_at.set(None);
+            if following != LocationMode::Follow {
                 return;
             }
             let panned = followed_to
@@ -845,6 +889,94 @@ fn use_location_reading(
         }
     });
     reading
+}
+
+/// Turns the map with the phone (`on`), or back to north up: the motion sensors run only
+/// meanwhile.
+fn set_heading_up(map: &mut MapController, heading_up: &mut State<bool>, on: bool) {
+    location::set_heading_tracking(on);
+    heading_up.set(on);
+    if !on {
+        map.set_rotation(None);
+    }
+}
+
+/// While [`MapCompass`]'s `heading_up`: turns the map with the phone, about the middle of the
+/// map (where [`follow`] keeps the device's dot), and points the dot's arrow the same way.
+fn use_compass_turning(mut map: MapController, heading_up: State<bool>) {
+    let heading = location::use_heading();
+    let screen = use_consume::<Memo<Screen>>();
+    use_side_effect(move || {
+        let Some(heading) = *heading.read() else {
+            return;
+        };
+        if !*heading_up.peek() || heading.accuracy == location::HeadingAccuracy::Unreliable {
+            return;
+        }
+        let size = map.viewport_size.peek().size;
+        let insets = screen.peek().insets;
+        let pivot = (
+            size.width / 2.0,
+            insets.top + (size.height - insets.top - insets.bottom).max(0.0) / 2.0,
+        );
+        map.set_rotation(Some(map_component::MapRotation {
+            bearing: heading.degrees,
+            pivot,
+        }));
+        let location = *map.user_location.peek();
+        if let Some(mut location) = location {
+            location.bearing = Some(heading.degrees);
+            map.set_user_location(Some(location));
+        }
+    });
+}
+
+/// The map's compass, under the map controls: its needle points north on the map. A tap
+/// switches north up ↔ the map turned the way the phone faces (where the phone has motion
+/// sensors); a map turned by two fingers goes back to north first. Without sensors (desktop) it
+/// shows only while the map is turned, to turn it back.
+#[derive(PartialEq)]
+struct MapCompass {
+    map: MapController,
+    heading_up: State<bool>,
+}
+
+impl Component for MapCompass {
+    fn render(&self) -> impl IntoElement {
+        theme::use_theme();
+        let screen = use_screen();
+        let mut heading_up = self.heading_up;
+        use_compass_turning(self.map.clone(), heading_up);
+        // Back from guiding (which stopped the sensors) still turned with the phone: again.
+        use_hook(|| {
+            if *heading_up.peek() {
+                location::set_heading_tracking(true);
+            }
+        });
+        let rotation = *self.map.rotation.read();
+        let turned = *heading_up.read();
+        if rotation.is_none() && !location::AVAILABLE {
+            return rect().into_element();
+        }
+        let bearing = rotation.map_or(0.0, |rotation| rotation.bearing);
+        let mut map = self.map.clone();
+        rect()
+            .position(
+                Position::new_absolute()
+                    .top(12. + 2.0 * MAP_BUTTON_STEP + screen.controls_top())
+                    .right(12.),
+            )
+            .layer(Layer::Overlay)
+            .cursor(CursorIcon::Pointer)
+            .a11y_alt(if turned || rotation.is_some() { "North up" } else { "Turn with the phone" })
+            .on_press(move |_: Event<PressEventData>| {
+                haptic(Haptic::Press);
+                let on = !turned && rotation.is_none() && location::AVAILABLE;
+                set_heading_up(&mut map, &mut heading_up, on);
+            })
+            .child(compass_face(bearing, MAP_BUTTON, MAP_ICON))
+            .into_element()
+    }
 }
 
 /// Where a double tap zooms to: street level from further out, else a bit closer.

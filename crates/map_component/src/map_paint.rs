@@ -57,6 +57,9 @@ pub fn paint_map(
     // selected place isn't an already-visible POI icon — see `MapController::marker_world`.
     marker_world: Option<(f64, f64)>,
     route_overlay: Option<&crate::overlay::RouteOverlay>,
+    // The user's location (world position) and the half-size in px of its marker, which labels
+    // keep clear of.
+    user_location: Option<((f64, f64), f32)>,
 ) {
     let time_start = time::Instant::now();
     let zoom = zoom_val as f64;
@@ -391,6 +394,13 @@ pub fn paint_map(
         &viewport,
         icon_candidates,
         sprite_sheet.as_deref(),
+        &user_location
+            .map(|((world_x, world_y), half)| {
+                let (x, y) = viewport.world_to_screen(world_x, world_y);
+                Rect::from_ltrb(x - half, y - half, x + half, y + half)
+            })
+            .into_iter()
+            .collect::<Vec<_>>(),
     );
     // Fades in flight need further frames — keep repainting until they settle (opacities clamp,
     // so this always terminates).

@@ -146,7 +146,8 @@ pub fn open_url(url: impl Into<String>) {
     Platform::get().open_url(url);
 }
 
-/// Keeps the screen on (Android), e.g. while guiding a walk. No-op on desktop.
+/// Keeps the screen on (Android) while guiding, and shows the app over the lock screen meanwhile.
+/// No-op on desktop.
 pub fn keep_screen_on(on: bool) {
     #[cfg(target_os = "android")]
     if let Err(e) = call_activity("setKeepScreenOn", "(Z)V", &[Arg::Bool(on)]) {
@@ -178,6 +179,38 @@ pub fn set_guidance(text: Option<&str>) {
     }
     #[cfg(not(target_os = "android"))]
     let _ = text;
+}
+
+/// Trip recording on (Android): the foreground service runs for it too, so location keeps
+/// coming with the app in the background or the screen off (see `crate::recording`). No-op on
+/// desktop.
+pub fn set_recording(on: bool) {
+    #[cfg(target_os = "android")]
+    if let Err(e) = call_activity("setRecording", "(Z)V", &[Arg::Bool(on)]) {
+        log::warn!("set_recording failed: {e}");
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = on;
+}
+
+/// Shares the file at `path` (of type `mime`, `subject` as its title) through the system share
+/// sheet (Android: it must be under the cache's `shared/` folder, which `MainActivity`'s
+/// FileProvider serves). Elsewhere there's none: the file is left where it is.
+pub fn share_file(path: &std::path::Path, mime: &str, subject: &str) {
+    #[cfg(target_os = "android")]
+    if let Err(e) = call_activity(
+        "shareFile",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+        &[
+            Arg::Str(&path.to_string_lossy()),
+            Arg::Str(mime),
+            Arg::Str(subject),
+        ],
+    ) {
+        log::warn!("share_file failed: {e}");
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (path, mime, subject);
 }
 
 /// Kinds of haptic feedback, mapped to Android's `HapticFeedbackConstants` in `MainActivity`.

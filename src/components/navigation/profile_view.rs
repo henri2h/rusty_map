@@ -1,5 +1,6 @@
-//! The elevation profile of a walk: an area chart of height against distance, with the total
-//! climb and descent, and a crosshair readout under the pointer (or finger, dragged along it).
+//! The elevation profile of a walk or a ride: an area chart of height against distance, its
+//! line coloured by how steep the way up is, with the total climb and descent, the steepest
+//! climb, and a crosshair readout under the pointer (or finger, dragged along it).
 
 use crate::components::theme;
 use std::rc::Rc;
@@ -23,6 +24,26 @@ const SERIES: Color = Color::from_rgb(42, 120, 214);
 const GRID: Color = Color::from_rgb(232, 234, 237);
 
 const CHART_HEIGHT: f32 = 96.0;
+
+/// Uphill grades from which the line changes colour, as fractions…
+const GRADES: [f64; 3] = [0.03, 0.06, 0.09];
+/// …and their colours: amber, orange, red — steeper is hotter.
+const GRADE_COLORS: [Color; 3] = [
+    Color::from_rgb(222, 160, 20),
+    Color::from_rgb(235, 110, 25),
+    Color::from_rgb(210, 45, 45),
+];
+
+/// The colour a way up `grade` steep (a fraction) is drawn in: the series' blue when gentle,
+/// flat or downhill.
+pub fn grade_color(grade: f64) -> Color {
+    GRADES
+        .iter()
+        .zip(GRADE_COLORS)
+        .rev()
+        .find(|(from, _)| grade >= **from)
+        .map_or(SERIES, |(_, color)| color)
+}
 /// A flat walk still gets this much vertical range, so a 2 m bump doesn't look like a hill.
 const MIN_RANGE_M: f64 = 20.0;
 
@@ -80,6 +101,10 @@ impl Component for ElevationProfile {
         };
 
         let length = profile.samples.last().map_or(0.0, |(at, _)| *at);
+        let steepest = profile
+            .climbs()
+            .into_iter()
+            .max_by(|a, b| a.grade().total_cmp(&b.grade()));
         let (low, high) = value_range(&profile);
         let hovered = (*hover.read()).map(|fraction| {
             let along = length * fraction as f64;
@@ -180,6 +205,61 @@ impl Component for ElevationProfile {
                     .child(axis_label("0".to_string()).width(Size::flex(1.0)))
                     .child(axis_label(distance_text(length))),
             )
+            .maybe_child(steepest.map(|climb| {
+                rect()
+                    .vertical()
+                    .width(Size::fill())
+                    .spacing(4.0)
+                    .margin((8.0f32, 0.0f32, 0.0f32, 0.0f32))
+                    .child(
+                        rect()
+                            .horizontal()
+                            .cross_align(Alignment::Center)
+                            .spacing(6.0)
+                            .child(
+                                SvgViewer::new(lucide::mountain())
+                                    .width(Size::px(14.))
+                                    .height(Size::px(14.))
+                                    .color(grade_color(climb.grade())),
+                            )
+                            .child(
+                                label()
+                                    .text(format!(
+                                        "Steepest climb: {:.0} % for {}, from {}",
+                                        climb.grade() * 100.0,
+                                        distance_text(climb.length_m()),
+                                        distance_text(climb.start_m),
+                                    ))
+                                    .font_size(text_size(12.0))
+                                    .color(theme::text()),
+                            ),
+                    )
+                    .child(
+                        // What the line's colours mean.
+                        rect()
+                            .horizontal()
+                            .cross_align(Alignment::Center)
+                            .spacing(10.0)
+                            .children(["3–6 %", "6–9 %", "9 %+"].into_iter().zip(GRADE_COLORS).map(
+                                |(text, color)| {
+                                    rect()
+                                        .horizontal()
+                                        .cross_align(Alignment::Center)
+                                        .spacing(4.0)
+                                        .child(
+                                            rect()
+                                                .width(Size::px(12.0))
+                                                .height(Size::px(3.0))
+                                                .corner_radius(1.5f32)
+                                                .background(color),
+                                        )
+                                        .child(axis_label(text.to_string()))
+                                        .into_element()
+                                },
+                            )),
+                    )
+                    .into_element()
+            }))
             .into_element()
     }
 
@@ -234,20 +314,30 @@ fn draw(
         canvas.draw_line((0.0, line_y), (width, line_y), &grid);
     }
 
-    let mut line = PathBuilder::new();
     let mut area = PathBuilder::new();
     area.move_to((x(0.0), height));
-    for (index, (along, z)) in samples.iter().enumerate() {
-        let point = (x(*along), y(*z));
-        if index == 0 {
-            line.move_to(point);
-        } else {
-            line.line_to(point);
-        }
-        area.line_to(point);
+    for (along, z) in samples {
+        area.line_to((x(*along), y(*z)));
     }
     area.line_to((x(length), height));
     area.close();
+    // The line in runs of one colour, by the grade at each stretch's middle.
+    let mut runs: Vec<(Color, PathBuilder)> = Vec::new();
+    for pair in samples.windows(2) {
+        let (from, to) = ((x(pair[0].0), y(pair[0].1)), (x(pair[1].0), y(pair[1].1)));
+        let color = grade_color(profile.grade_at((pair[0].0 + pair[1].0) / 2.0));
+        match runs.last_mut() {
+            Some((last, path)) if *last == color => {
+                path.line_to(to);
+            }
+            _ => {
+                let mut path = PathBuilder::new();
+                path.move_to(from);
+                path.line_to(to);
+                runs.push((color, path));
+            }
+        }
+    }
 
     let mut fill = Paint::default();
     fill.set_anti_alias(true);
@@ -260,8 +350,10 @@ fn draw(
     stroke.set_stroke_width(2.0);
     stroke.set_stroke_join(PaintJoin::Round);
     stroke.set_stroke_cap(PaintCap::Round);
-    stroke.set_color(SERIES);
-    canvas.draw_path(&line.detach(), &stroke);
+    for (color, mut path) in runs {
+        stroke.set_color(color);
+        canvas.draw_path(&path.detach(), &stroke);
+    }
 
     if let Some(fraction) = hover {
         let along = length * fraction as f64;

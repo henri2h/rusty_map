@@ -76,6 +76,15 @@ impl UserLocation {
 /// Earth's equatorial circumference in meters: one world unit across at the equator.
 const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.686;
 const LOCATION_BLUE: SkColor = SkColor::from_rgb(26, 115, 232);
+/// The accuracy circle's fill opacity (of 255) while it covers at most half the way to the
+/// visible area's farthest corner.
+const ACCURACY_FILL_ALPHA: f32 = 40.0;
+
+/// Half the size, in px, of the marker [`draw_user_location`] draws (the dot with its heading
+/// wedge, or navigation's arrow disc), for labels to keep clear of.
+pub(crate) fn user_location_half_size(location: &UserLocation) -> f32 {
+    if location.navigating { 20.0 } else { 18.0 }
+}
 
 pub(crate) fn draw_user_location(
     canvas: &freya::engine::prelude::Canvas,
@@ -101,8 +110,27 @@ pub(crate) fn draw_user_location(
         let radius = (accuracy as f64 / meters_per_px) as f32;
         // Only when it reaches past the dot itself.
         if radius > 10.0 {
-            paint.set_color(SkColor::from_argb(40, 26, 115, 232));
-            canvas.draw_circle(center, radius, &paint);
+            // A poor fix's circle can cover the whole map: its tint would then only wash the map
+            // out blue, saying nothing. The fill fades out as the circle grows to cover all of it
+            // (reaching the visible area's farthest corner); the outline stays.
+            let farthest = canvas.local_clip_bounds().map_or(f32::INFINITY, |bounds| {
+                [
+                    (bounds.left, bounds.top),
+                    (bounds.right, bounds.top),
+                    (bounds.left, bounds.bottom),
+                    (bounds.right, bounds.bottom),
+                ]
+                .into_iter()
+                .map(|(x, y)| (x - center.0).hypot(y - center.1))
+                .fold(0.0, f32::max)
+            });
+            let covered = radius / farthest;
+            let fade = (2.0 * (1.0 - covered)).clamp(0.0, 1.0);
+            let alpha = (ACCURACY_FILL_ALPHA * fade) as u8;
+            if alpha > 0 {
+                paint.set_color(SkColor::from_argb(alpha, 26, 115, 232));
+                canvas.draw_circle(center, radius, &paint);
+            }
             paint.set_style(PaintStyle::Stroke);
             paint.set_stroke_width(1.0);
             paint.set_color(SkColor::from_argb(110, 26, 115, 232));

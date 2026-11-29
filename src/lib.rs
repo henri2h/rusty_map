@@ -2,6 +2,7 @@ pub mod components;
 pub mod location;
 pub mod mobile;
 pub mod pages;
+pub mod recording;
 pub mod route;
 
 use freya::prelude::*;

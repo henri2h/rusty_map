@@ -56,6 +56,8 @@ pub struct Departure {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, Deserialize)]
 pub enum Mode {
     Walk,
+    /// Riding your own bike: to the first stop, from the last (see `journey::plan`'s `with_bike`).
+    Bike,
     Bus,
     Tram,
     Subway,
@@ -74,6 +76,7 @@ impl Mode {
             | "REGIONAL_RAIL" | "SUBURBAN" => Mode::Rail,
             "FERRY" => Mode::Ferry,
             "WALK" => Mode::Walk,
+            "BIKE" => Mode::Bike,
             _ => Mode::Other,
         }
     }

@@ -186,18 +186,31 @@ impl Component for Planner {
             .child(mode_tabs(mode_state, mode))
             .maybe_child(match mode {
                 TravelMode::Car => Some(avoid_chips(route_options)),
-                TravelMode::Bike => Some(bike_chips(route_options)),
+                TravelMode::Bike => {
+                    Some(bike_chips(route_options, stops.iter().any(Option::is_some)))
+                }
                 _ => None,
             })
             // A walk, a ride or a drive leaves now: no departure time to pick.
             .maybe_child((mode == TravelMode::Transit).then(|| {
+                let with_bike = route_options.read().bike_on_transit;
                 rect()
+                    .vertical()
                     .margin((10.0f32, 0.0f32, 0.0f32, 4.0f32))
                     .child(WhenPicker {
                         when: when_state,
                         allow_arrive: true,
                         icon: true,
                     })
+                    // Riding to the stops, and on vehicles that take bikes.
+                    .child(
+                        rect()
+                            .horizontal()
+                            .margin((8.0f32, 0.0f32, 0.0f32, 0.0f32))
+                            .child(option_chip(route_options, "With my bike", with_bike, |o| {
+                                o.bike_on_transit = !o.bike_on_transit
+                            })),
+                    )
                     .into_element()
             }));
 
@@ -207,9 +220,15 @@ impl Component for Planner {
             .height(Size::fill())
             .maybe_child((!trip_open).then(|| form.into_element()))
             .maybe_child(match (from, to, mode) {
-                (Some(from), Some(to), TravelMode::Transit) => {
-                    Some(Itineraries { from, to, when }.into_element())
-                }
+                (Some(from), Some(to), TravelMode::Transit) => Some(
+                    Itineraries {
+                        from,
+                        to,
+                        when,
+                        with_bike: route_options.read().bike_on_transit,
+                    }
+                    .into_element(),
+                ),
                 (Some(from), Some(to), TravelMode::Walk | TravelMode::Bike | TravelMode::Car) => {
                     let profile = match mode {
                         TravelMode::Bike => Profile::Bike,
@@ -415,16 +434,40 @@ fn avoid_chips(options: State<RouteOptions>) -> Element {
     )
 }
 
-/// Cycling: the bike (one of the types, with or without assist), and what to keep off.
-fn bike_chips(options: State<RouteOptions>) -> Element {
+/// Cycling: your own bike — its type, with or without assist, and what to keep off — or a
+/// bike-share one (the operators' bikes nearby, the router picking).
+fn bike_chips(options: State<RouteOptions>, stops: bool) -> Element {
     let current = *options.read();
+    let ride = chip_row(
+        "Bike",
+        vec![
+            option_chip(options, "Mine", !current.bike_share, |o| o.bike_share = false),
+            option_chip(options, "Bike-share", current.bike_share, |o| o.bike_share = true),
+        ],
+    );
+    if current.bike_share {
+        return rect()
+            .vertical()
+            .child(ride)
+            // A shared bike goes straight there (see `route::fetch_routes`).
+            .maybe_child(stops.then(|| {
+                label()
+                    .text("Bike-share trips go straight there: stops are left out.")
+                    .font_size(text_size(12.0))
+                    .color(theme::text_faint())
+                    .margin((8.0f32, 0.0f32, 0.0f32, 4.0f32))
+                    .into_element()
+            }))
+            .into_element();
+    }
     let kind = |bike: BikeType, change: fn(&mut RouteOptions)| {
         option_chip(options, bike.label(), current.bike == bike, change)
     };
     rect()
         .vertical()
+        .child(ride)
         .child(chip_row(
-            "Bike",
+            "Type",
             vec![
                 kind(BikeType::City, |o| o.bike = BikeType::City),
                 kind(BikeType::Road, |o| o.bike = BikeType::Road),
@@ -844,6 +887,8 @@ struct Itineraries {
     from: Endpoint,
     to: Endpoint,
     when: When,
+    /// Taking a bike along (see `journey::plan`).
+    with_bike: bool,
 }
 
 impl Component for Itineraries {
@@ -858,9 +903,12 @@ impl Component for Itineraries {
         let transit = use_consume::<TransitController>();
         let state = use_state(|| PlanLoad::Loading);
         let selected = use_state(|| 0usize);
+        // With a bike: no vehicle on the way known to take bikes, so these may not.
+        let mut unconfirmed = use_state(|| false);
 
         use_hook({
             let (from, to, when) = (self.from.clone(), self.to.clone(), self.when);
+            let with_bike = self.with_bike;
             let mut state = state;
             let mut map = transit.map.clone();
             move || {
@@ -871,10 +919,12 @@ impl Component for Itineraries {
                         from.name.clone(),
                         to.name.clone(),
                         when,
+                        with_bike,
                     )
                     .await
                     {
-                        Ok(mut itineraries) => {
+                        Ok((mut itineraries, bikes_unknown)) => {
+                            unconfirmed.set(bikes_unknown);
                             trip::sort(&mut itineraries, when);
                             if let Some(first) = itineraries.first() {
                                 show_on_map(&mut map, journey_overlay(first));
@@ -920,7 +970,23 @@ impl Component for Itineraries {
             )],
             PlanLoad::Ready(itineraries) => {
                 let tags = trip::tags(itineraries);
-                itineraries
+                let note = (*unconfirmed.read()).then(|| {
+                    rect()
+                        .horizontal()
+                        .cross_align(Alignment::Center)
+                        .spacing(6.0)
+                        .margin((0.0f32, 4.0f32, 10.0f32, 4.0f32))
+                        .child(icon(lucide::info(), theme::text_faint(), 14.0))
+                        .child(
+                            label()
+                                .text("Which vehicles take bikes isn't known here: check before boarding.")
+                                .font_size(text_size(12.0))
+                                .color(theme::text_muted()),
+                        )
+                        .into_element()
+                });
+                note.into_iter()
+                    .chain(itineraries
                     .iter()
                     .zip(tags)
                     .enumerate()
@@ -941,7 +1007,7 @@ impl Component for Itineraries {
                             }
                             show_on_map(&mut transit.map, overlay.clone());
                         })
-                    })
+                    }))
                     .collect()
             }
         };
@@ -977,6 +1043,7 @@ impl Component for Itineraries {
             position(&self.from),
             position(&self.to),
             self.when,
+            self.with_bike,
         ))
     }
 }

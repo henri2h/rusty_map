@@ -29,8 +29,14 @@ pub async fn load_style() -> StyleSpec {
 
 /// [`load_style`] for the style at `url`.
 pub async fn load_style_at(url: &str) -> StyleSpec {
+    // Tracks, private roads and cycleways told apart from streets (see `style::ways`), and no
+    // boundaries along the shore (see `style::boundaries`).
+    let night = url == NIGHT_STYLE_URL;
+    let parse = |json: &str| {
+        style::parser::parse_style(&style::boundaries::adapt(&style::ways::adapt(json, night)))
+    };
     match fetch_text_cached(url.to_string()).await {
-        Ok(json) => match style::parser::parse_style(&json) {
+        Ok(json) => match parse(&json) {
             Ok(parsed) => {
                 log::info!("[style] loaded {url}");
                 return resolve_style(parsed).await;
@@ -39,7 +45,7 @@ pub async fn load_style_at(url: &str) -> StyleSpec {
                 log::warn!("[style] cached parse failed ({err}), invalidating and refetching");
                 invalidate_text_cache(url.to_string()).await;
                 if let Ok(json) = fetch_text_cached(url.to_string()).await
-                    && let Ok(parsed) = style::parser::parse_style(&json)
+                    && let Ok(parsed) = parse(&json)
                 {
                     log::info!("[style] loaded {url} after cache invalidation");
                     return resolve_style(parsed).await;

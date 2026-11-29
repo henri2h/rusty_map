@@ -451,6 +451,9 @@ pub fn draw_labels(
     viewport: &Viewport,
     icons: Vec<IconCandidate<'_>>,
     sprites: Option<&SpriteSheet>,
+    // Screen areas no label or icon may cover (the user's location dot): they're drawn over the
+    // labels, which would otherwise show half-hidden under them.
+    keep_clear: &[Rect],
 ) -> Vec<PlacedLabel> {
     // Fade bookkeeping: opacity advances by real elapsed time (capped so a long pause between
     // frames doesn't teleport a fade).
@@ -510,6 +513,9 @@ pub fn draw_labels(
     // Padded rects used for collision (kept separate from `PlacedLabel::rect`, which stays tight
     // for hover hit-testing).
     let mut collisions = CollisionGrid::default();
+    for rect in keep_clear {
+        collisions.insert(*rect);
+    }
     // Unpadded rects of placed text, for the icon pass below.
     let mut text_rects = CollisionGrid::default();
     if animator.metrics.len() > MAX_CACHED_METRICS {

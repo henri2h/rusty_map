@@ -169,13 +169,15 @@ pub fn simulate_route(points: Vec<(f64, f64)>, speed_mps: f64, detour: bool) {
                 let (back_lon, back_lat) = point_at(&points, &along, (walked - 120.0).max(0.0));
                 (back_lon, back_lat, 150.0, (heading.to_degrees() as f32 + 180.0) % 360.0)
             };
-            READING.send_replace(Reading::Fix(Fix {
+            let fix = Fix {
                 lat: lat + north / metres_per_degree,
                 lon: lon + east / (metres_per_degree * lat.to_radians().cos()),
                 accuracy_m: Some(accuracy),
                 bearing: Some(course),
                 speed_mps: Some(speed_mps as f32),
-            }));
+            };
+            crate::recording::on_fix(&fix);
+            READING.send_replace(Reading::Fix(fix));
             for step in 0..20 {
                 let at = walked + speed_mps * step as f64 / 20.0;
                 let facing = bearing(point_at(&points, &along, at), point_at(&points, &along, at + 5.0));
@@ -255,13 +257,16 @@ mod android {
         bearing: jfloat,
         speed: jfloat,
     ) {
-        READING.send_replace(Reading::Fix(Fix {
+        let fix = Fix {
             lat,
             lon,
             accuracy_m: (accuracy >= 0.0).then_some(accuracy),
             bearing: (!bearing.is_nan()).then_some(bearing),
             speed_mps: (speed.is_finite() && speed >= 0.0).then_some(speed),
-        }));
+        };
+        // Here, not in the UI: it doesn't run while the app is in the background.
+        crate::recording::on_fix(&fix);
+        READING.send_replace(Reading::Fix(fix));
     }
 
     /// `MainActivity.nativeLocationUnavailable`: permission refused or location turned off.

@@ -74,6 +74,9 @@ pub struct MapController {
     /// Public-transport overlay on/off (see `style::transit::with_transit`). The map re-styles
     /// itself when this changes.
     pub transit: State<bool>,
+    /// Cycling overlay on/off (see `style::bike::with_bikes`): cycleways and tracks by how hard
+    /// they ride. Re-styles like [`Self::transit`].
+    pub bikes: State<bool>,
     /// Night mode: the dark style (see `map_style_loader::NIGHT_STYLE_URL`), loaded the first
     /// time it's asked for. The map re-styles itself when this changes.
     pub night: State<bool>,
@@ -116,6 +119,7 @@ impl PartialEq for MapController {
             && self.viewport_size == other.viewport_size
             && self.marker_world == other.marker_world
             && self.transit == other.transit
+            && self.bikes == other.bikes
             && self.night == other.night
             && self.pois == other.pois
             && self.route_overlay == other.route_overlay
@@ -143,6 +147,7 @@ impl MapController {
         let rotation = use_state::<Option<MapRotation>>(|| None);
         let marker_world = use_state::<Option<(f64, f64)>>(|| None);
         let transit = use_state(|| false);
+        let bikes = use_state(|| false);
         let night = use_state(|| false);
         let pois = use_state(|| true);
         let route_overlay = use_state::<Option<Rc<RouteOverlay>>>(|| None);
@@ -164,6 +169,7 @@ impl MapController {
             rotation,
             marker_world,
             transit,
+            bikes,
             night,
             pois,
             route_overlay,

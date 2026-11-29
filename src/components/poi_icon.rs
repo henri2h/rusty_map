@@ -50,6 +50,8 @@ pub fn lucide_icon(kind: &str, class: Option<&str>) -> Bytes {
         "artwork" | "arts_centre" | "gallery" => lucide::palette(),
         "fuel" => lucide::fuel(),
         "charging_station" => lucide::plug_zap(),
+        "bicycle_repair_station" | "bicycle_repair_shop" | "bicycle_pump" => lucide::wrench(),
+        "bicycle" | "bicycle_parking" | "bicycle_rental" => lucide::bike(),
         "parking" => lucide::square_parking(),
         "car_rental" | "car_wash" => lucide::car(),
         "hotel" | "hostel" | "motel" | "guest_house" => lucide::bed(),

@@ -50,6 +50,7 @@ pub fn mode_icon(mode: Mode) -> Bytes {
         Mode::Rail | Mode::Other => lucide::train_front(),
         Mode::Ferry => lucide::ship(),
         Mode::Walk => lucide::footprints(),
+        Mode::Bike => lucide::bike(),
     }
 }
 
