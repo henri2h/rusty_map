@@ -1,0 +1,34 @@
+# Serves the tiles built by `just build` (out/rusty_map.pmtiles) with Martin, plus a PostGIS database
+# Martin also publishes. Credentials come from .env (copy .env.example).
+#   docker compose up -d
+services:
+  martin:
+    image: ghcr.io/maplibre/martin:2.0.0-beta.3
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3020:3000"
+    working_dir: /tiles
+    volumes:
+      - .:/tiles:ro
+    environment:
+      - DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db/${POSTGRES_DB}
+    command: ["--config", "martin.yaml"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgis/postgis:17-3.5-alpine
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB}
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      # persist PostgreSQL data in a local directory outside of the docker container
+      - ./data/db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

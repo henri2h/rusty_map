@@ -1,0 +1,52 @@
+# Builds rusty_map's self-hosted vector tiles from an OpenStreetMap extract into one archive,
+# rusty_map.pmtiles: the OpenMapTiles schema (what the osm-bright style expects) plus the
+# `transit_lines`, `poi_details`, `bike_ways`, `bike_routes` and `road_access` layers and bike
+# stops in `poi` (RustyMapTiles.java). See README.md.
+#
+#   just fetch   # download Planetiler, the OSM extract and the other sources (slow)
+#   just build   # build the archive from what `fetch` downloaded
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+area := env("AREA", "europe/france")                    # Geofabrik extract path
+planetiler_version := env("PLANETILER_VERSION", "0.10.2")
+java_heap := env("JAVA_HEAP", "16g")
+work := env("WORK", justfile_directory() / "work")      # downloads + temporary files (~3x the extract)
+out := env("OUT", justfile_directory() / "out")         # published archive
+bus := env("BUS", "true")                               # include bus lines in transit_lines
+user_agent := "rusty_map tile build (map@carnot.cc)"
+
+jar := work / "planetiler-" + planetiler_version + ".jar"
+extract := work / "sources" / file_name(area) + ".osm.pbf"
+
+# The OSM extract is only re-downloaded when Geofabrik has a newer one; Planetiler's other
+# sources (water polygons, Natural Earth, lake centerlines, tile weights) when missing.
+# Download Planetiler, the OSM extract and the other sources (slow)
+fetch:
+	mkdir -p "{{work}}/sources" "{{work}}/tmp"
+	if [[ ! -f "{{jar}}" ]]; then \
+	  echo "Downloading Planetiler {{planetiler_version}}"; \
+	  curl -fL -A "{{user_agent}}" -o "{{jar}}.part" \
+	    "https://github.com/onthegomap/planetiler/releases/download/v{{planetiler_version}}/planetiler.jar"; \
+	  mv "{{jar}}.part" "{{jar}}"; \
+	fi
+	@echo "Updating extract {{area}}"
+	curl -fL -A "{{user_agent}}" -z "{{extract}}" -o "{{extract}}.part" \
+	  "https://download.geofabrik.de/{{area}}-latest.osm.pbf"
+	if [[ -s "{{extract}}.part" ]]; then mv "{{extract}}.part" "{{extract}}"; else rm -f "{{extract}}.part"; fi
+	cd "{{work}}" && java -cp "{{jar}}" "{{justfile_directory()}}/RustyMapTiles.java" \
+	  --osm_path="{{extract}}" --download --only_download --download_dir="{{work}}/sources" \
+	  --tmpdir="{{work}}/tmp"
+
+# The archive is written next to the previous one and swapped in only once complete, so a
+# server reading it never sees a half-written file.
+# Build out/rusty_map.pmtiles from what `fetch` downloaded, without touching the network
+build:
+	@[[ -f "{{jar}}" && -f "{{extract}}" ]] || { echo "Missing {{jar}} or {{extract}}: run 'just fetch' first" >&2; exit 1; }
+	mkdir -p "{{work}}/tmp" "{{out}}"
+	@echo "Building tiles (bus lines: {{bus}})"
+	cd "{{work}}" && java -Xmx{{java_heap}} -cp "{{jar}}" "{{justfile_directory()}}/RustyMapTiles.java" \
+	  --osm_path="{{extract}}" --download_dir="{{work}}/sources" --tmpdir="{{work}}/tmp" \
+	  --bus="{{bus}}" --output="{{out}}/rusty_map.new.pmtiles" --force
+	mv "{{out}}/rusty_map.new.pmtiles" "{{out}}/rusty_map.pmtiles"
+	ls -lh "{{out}}"

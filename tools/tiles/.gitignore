@@ -1,0 +1,4 @@
+work/
+out/
+pg_data/
+.env

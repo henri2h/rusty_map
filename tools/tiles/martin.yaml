@@ -1,0 +1,10 @@
+# Martin (https://maplibre.org/martin/) config, used by compose.yaml (run from this directory):
+#   /rusty_map/{z}/{x}/{y}  tiles built by `just build`
+#   /rusty_map              TileJSON
+# Paths are relative to the directory Martin runs in (this one).
+listen_addresses: '0.0.0.0:3000'
+postgres:
+  connection_string: ${DATABASE_URL}
+pmtiles:
+  sources:
+    rusty_map: out/rusty_map.pmtiles
