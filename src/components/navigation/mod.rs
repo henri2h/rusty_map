@@ -298,6 +298,10 @@ pub struct NavigationController {
     pub fuel: State<along::Fuel>,
     /// The next map tap adds a stop there (see [`Self::add_stop`]).
     pub picking_stop: State<bool>,
+    /// The list of the turns still ahead is open (a tap on the banner).
+    pub turn_list: State<bool>,
+    /// The places the stop panel lists, pinned on the map by index (see `ALONG_LAYER`).
+    pub along_places: State<Rc<Vec<along::AlongPlace>>>,
     reroute: mpsc::UnboundedSender<(f64, f64)>,
     /// Routes to fetch the speed limits of, for the trip under way.
     limits: mpsc::UnboundedSender<Rc<Route>>,
@@ -324,6 +328,8 @@ impl PartialEq for NavigationController {
             && self.panel == other.panel
             && self.fuel == other.fuel
             && self.picking_stop == other.picking_stop
+            && self.turn_list == other.turn_list
+            && self.along_places == other.along_places
             && Rc::ptr_eq(&self.followed_to, &other.followed_to)
             && Rc::ptr_eq(&self.reckoning, &other.reckoning)
             && Rc::ptr_eq(&self.map_heading, &other.map_heading)
@@ -360,6 +366,8 @@ impl NavigationController {
             panel: use_state(|| None),
             fuel: use_state(along::Fuel::load),
             picking_stop: use_state(|| false),
+            turn_list: use_state(|| false),
+            along_places: use_state(|| Rc::new(Vec::new())),
             followed_to: use_hook(|| Rc::new(Cell::new(None))),
             reckoning,
             reckon_wake: use_hook(|| Rc::new(Notify::new())),
@@ -455,6 +463,7 @@ impl NavigationController {
         self.map.set_pois(true);
         self.panel.set(None);
         self.picking_stop.set(false);
+        self.turn_list.set(false);
         self.map.set_user_location(None);
         self.reckoning.replace(None);
         self.followed_to.set(None);
@@ -475,20 +484,50 @@ impl NavigationController {
     /// or until the traveller sets off: from standing, at once; already moving, after a stop.
     /// Toggled off, following again.
     pub fn toggle_overview(&mut self, insets: mobile::Insets) {
+        if self.session.peek().as_ref().is_some_and(|trip| trip.overview.is_some()) {
+            self.end_overview();
+            return;
+        }
+        self.frame_trip(insets, insets.bottom + BOTTOM_BAR_HEIGHT, &[], true);
+    }
+
+    /// Back to following from the overview (see [`Self::frame_trip`]).
+    pub fn end_overview(&mut self) {
+        if let Some(trip) = self.session.write().as_mut()
+            && trip.overview.is_some()
+        {
+            trip.overview = None;
+            trip.following = true;
+            self.followed_to.set(None);
+        }
+    }
+
+    /// The overview: north up, framing the route still ahead (`with_route`) and `places`
+    /// (`(lon, lat)`: stops on offer), in the map left by the banner and `cover_bottom` (the
+    /// bottom bar, or the stop panel over it). Ends as [`Self::toggle_overview`] says.
+    pub fn frame_trip(
+        &mut self,
+        insets: mobile::Insets,
+        cover_bottom: f32,
+        places: &[(f64, f64)],
+        with_route: bool,
+    ) {
         let mut guard = self.session.write();
         let Some(trip) = guard.as_mut() else {
             return;
         };
-        if trip.overview.is_some() {
-            trip.overview = None;
-            trip.following = true;
-            self.followed_to.set(None);
-            return;
-        }
         trip.following = false;
-        trip.overview = Some(moving(trip.route.profile, trip.speed_mps));
+        if trip.overview.is_none() {
+            trip.overview = Some(moving(trip.route.profile, trip.speed_mps));
+        }
         let along = trip.update.map_or(0.0, |update| update.along_m);
-        let remaining = stretch(&trip.route, along, *trip.route.along.last().unwrap_or(&0.0));
+        let mut points = if with_route {
+            stretch(&trip.route, along, *trip.route.along.last().unwrap_or(&0.0))
+        } else {
+            vec![point_at(&trip.route.points, &trip.route.along, along)]
+        };
+        points.extend_from_slice(places);
+        let remaining = points;
         let bounds = remaining.iter().fold(None, |bounds, &(lon, lat)| {
             let (x, y) = lonlat_to_world(lon, lat);
             Some(match bounds {
@@ -504,7 +543,7 @@ impl NavigationController {
                 bounds,
                 Insets {
                     top: insets.top + BANNER_HEIGHT + 24.0,
-                    bottom: insets.bottom + BOTTOM_BAR_HEIGHT + 24.0,
+                    bottom: cover_bottom + 24.0,
                     left: 24.0,
                     right: 24.0,
                 },

@@ -622,6 +622,7 @@ impl Component for EndpointField {
         let here = (focused && !self.endpoint.as_ref().is_some_and(Endpoint::is_here)).then(|| {
             let mut transit = transit.clone();
             let mut results = results;
+            let mut query = query;
             let fix = crate::location::current_fix();
             let waiting = fix.is_none();
             rect()
@@ -637,8 +638,12 @@ impl Component for EndpointField {
                     results.set(Vec::new());
                     match crate::location::current_fix() {
                         Some(fix) => transit.set_endpoint(Endpoint::here(fix)),
-                        // No fix yet: location on, and the field filled once one comes.
-                        None => transit.await_location(field),
+                        // No fix yet: location on, and the field filled once one comes —
+                        // emptied meanwhile, its placeholder saying so.
+                        None => {
+                            query.set(String::new());
+                            transit.await_location(field);
+                        }
                     }
                 })
                 .child(

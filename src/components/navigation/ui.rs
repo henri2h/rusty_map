@@ -11,7 +11,7 @@ use std::{
 };
 
 use freya::{icons::lucide, prelude::*};
-use map_component::{OverlayPath, RouteOverlay};
+use map_component::{IconGlyph, MapItem, MapLayer, OverlayPath, RouteOverlay};
 use torin::{content::Content, position::Position, prelude::Direction};
 
 use crate::{
@@ -643,6 +643,7 @@ impl Component for NavigationBanner {
                     .maybe_child((!lanes.is_empty()).then(|| lane_strip(&lanes))),
             );
 
+        let mut turn_list = nav.turn_list;
         rect()
             .position(Position::new_absolute().top(0.).left(0.))
             .width(Size::window_percent(100.))
@@ -650,6 +651,12 @@ impl Component for NavigationBanner {
             .corner_radius((0.0f32, 0.0f32, 16.0f32, 16.0f32))
             .overflow(Overflow::Clip)
             .background(background)
+            // A tap: every turn still ahead.
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_: Event<PressEventData>| {
+                haptic(Haptic::Press);
+                turn_list.toggle();
+            })
             .shadow((
                 0.0f32,
                 2.0f32,
@@ -714,6 +721,13 @@ fn signpost_plate(towards: &str) -> Element {
         .padding((3.0f32, 8.0f32))
         .corner_radius(6.0f32)
         .background(background)
+        // A white plate stays a plate on a white page.
+        .border(
+            Border::new()
+                .fill(Color::from_argb(if motorway { 0 } else { 70 }, 0, 0, 0))
+                .width(1.0)
+                .alignment(BorderAlignment::Inner),
+        )
         .child(
             label()
                 .text(towards.to_string())
@@ -743,6 +757,13 @@ fn road_plate(road: &str) -> Element {
         .padding((1.0f32, 6.0f32))
         .corner_radius(4.0f32)
         .background(background)
+        // A white plate (a communal road's) stays a plate on a white page.
+        .border(
+            Border::new()
+                .fill(Color::from_argb(70, 0, 0, 0))
+                .width(1.0)
+                .alignment(BorderAlignment::Inner),
+        )
         .child(
             label()
                 .text(road.to_string())
@@ -758,6 +779,152 @@ const START_BLUE: Color = Color::from_rgb(26, 115, 232);
 
 /// French motorway signs' blue.
 const MOTORWAY_SIGN: Color = Color::from_rgb(0, 82, 160);
+
+/// Every turn still ahead, over the map (a tap on the banner opens it; its ✕, or back,
+/// closes it): each with how far it is from here, its road numbers and signs, the next one
+/// highlighted.
+#[derive(PartialEq)]
+pub struct TurnList {}
+
+impl Component for TurnList {
+    fn render(&self) -> impl IntoElement {
+        theme::use_theme();
+        let screen = use_screen();
+        let nav = use_consume::<NavigationController>();
+        let open = *nav.turn_list.read();
+        let session = nav.session.read().clone();
+        let (true, Some(trip)) = (open, session) else {
+            return rect().into_element();
+        };
+        let along = trip.update.map_or(0.0, |update| update.along_m);
+        let next = trip.update.map_or(0, |update| update.maneuver);
+        let remaining_s = trip.update.map_or(trip.route.duration_s, |update| update.remaining_s);
+        let remaining_m = trip.update.map_or(trip.route.distance_m, |update| update.remaining_m);
+        let mut turn_list = nav.turn_list;
+        let rows = trip.route.maneuvers.iter().enumerate().skip(next.max(1)).map(|(index, maneuver)| {
+            let ahead = (trip.route.along_at(maneuver) - along).max(0.0);
+            let is_next = index == next;
+            rect()
+                .horizontal()
+                .content(Content::flex())
+                .width(Size::fill())
+                .cross_align(Alignment::Center)
+                .spacing(14.0)
+                .padding((tap_padding(10.0), 14.0))
+                .background(if is_next { theme::accent_tint() } else { Color::TRANSPARENT })
+                .border(
+                    Border::new()
+                        .fill(theme::divider())
+                        .width(BorderWidth { top: 0.0, right: 0.0, bottom: 1.0, left: 0.0 })
+                        .alignment(BorderAlignment::Inner),
+                )
+                .child(icon(icon_for(maneuver), if is_next { LINK } else { theme::text() }, 26.0))
+                .child(
+                    rect()
+                        .vertical()
+                        .width(Size::flex(1.0))
+                        .spacing(3.0)
+                        .child(
+                            label()
+                                .text(instruction_text(maneuver, &trip.destination.name))
+                                .font_size(text_size(15.0))
+                                .font_weight(if is_next { FontWeight::BOLD } else { FontWeight::NORMAL })
+                                .color(theme::text()),
+                        )
+                        .maybe_child((!maneuver.roads.is_empty() || maneuver.towards.is_some()).then(|| {
+                            rect()
+                                .horizontal()
+                                .cross_align(Alignment::Center)
+                                .spacing(6.0)
+                                .children(maneuver.roads.iter().take(2).map(|road| road_plate(road)))
+                                .maybe_child(maneuver.towards.as_deref().map(signpost_plate))
+                                .into_element()
+                        })),
+                )
+                .child(
+                    label()
+                        .text(distance_text(ahead))
+                        .font_size(text_size(14.0))
+                        .font_weight(FontWeight::BOLD)
+                        .color(if is_next { LINK } else { theme::text_muted() }),
+                )
+                .into_element()
+        });
+        rect()
+            .position(Position::new_absolute().top(0.).left(0.))
+            .width(Size::window_percent(100.))
+            .height(Size::window_percent(100.))
+            .layer(Layer::OverlayLevel(3))
+            .background(theme::surface())
+            .vertical()
+            // Back is the bottom bar's (see `NavigationBar`): it closes this first.
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .horizontal()
+                    .content(Content::flex())
+                    .cross_align(Alignment::Center)
+                    .spacing(12.0)
+                    .padding((14.0 + screen.insets.top, 16.0, 14.0, 16.0))
+                    .background(theme::surface())
+                    .border(
+                        Border::new()
+                            .fill(theme::divider())
+                            .width(BorderWidth { top: 0.0, right: 0.0, bottom: 1.0, left: 0.0 })
+                            .alignment(BorderAlignment::Inner),
+                    )
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::flex(1.0))
+                            .child(
+                                label()
+                                    .text("Directions")
+                                    .font_size(text_size(18.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .color(theme::text()),
+                            )
+                            .child(
+                                label()
+                                    .text(format!(
+                                        "{} · {} to {}",
+                                        duration_text(remaining_s as i64),
+                                        distance_text(remaining_m),
+                                        trip.destination.name
+                                    ))
+                                    .font_size(text_size(13.0))
+                                    .color(theme::text_muted())
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis),
+                            ),
+                    )
+                    .child(
+                        rect()
+                            .padding(tap_padding(8.0))
+                            .corner_radius(20.0f32)
+                            .background(theme::surface_alt())
+                            .cursor(CursorIcon::Pointer)
+                            .on_press(move |_: Event<PressEventData>| {
+                                haptic(Haptic::Press);
+                                turn_list.set(false);
+                            })
+                            .child(icon(lucide::x(), theme::text_muted(), 20.0)),
+                    ),
+            )
+            .child(
+                ScrollView::new()
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .direction(Direction::vertical())
+                    .children(rows)
+                    .child(rect().height(Size::px(16.0 + screen.insets.bottom))),
+            )
+            .into_element()
+    }
+}
+
+/// The map layer pinning the stop panel's places (see `NavigationController::along_places`).
+pub const ALONG_LAYER: u64 = 0x616c_6f6e; // "alon"
 
 /// Room the guidance banner takes at the top, kept clear by panels rising with the keyboard.
 const BANNER_CLEARANCE: f32 = 150.0;
@@ -865,7 +1032,11 @@ impl Component for NavigationBar {
             .cross_align(Alignment::Center)
             .spacing(12.0)
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
-                if is_back(&e.key) {
+                // Back closes the turn list when it's open (one handler, so the two can't race),
+                // else ends the trip.
+                if is_back(&e.key) && *back.turn_list.peek() {
+                    back.turn_list.set(false);
+                } else if is_back(&e.key) {
                     back.stop();
                 }
             })
@@ -951,11 +1122,13 @@ impl Component for RecenterChip {
         theme::use_theme();
         let screen = use_screen();
         let mut nav = use_consume::<NavigationController>();
+        // Not over the stop panel: closing it re-centres anyway.
         let show = nav
             .session
             .read()
             .as_ref()
-            .is_some_and(|walk| !walk.following && !walk.arrived);
+            .is_some_and(|walk| !walk.following && !walk.arrived)
+            && nav.panel.read().is_none();
         if !show {
             return rect().into_element();
         }
@@ -1205,6 +1378,24 @@ impl Component for AlongPanel {
         let screen = use_screen();
         let nav = use_consume::<NavigationController>();
         let query = use_state(String::new);
+        // Closed: its pins off the map, and back to following the car (its lists showed the
+        // whole trip, see `AlongList`).
+        let mut was_open = use_state(|| false);
+        use_side_effect({
+            let mut nav = nav.clone();
+            move || {
+                let open = nav.panel.read().is_some() || *nav.picking_stop.read();
+                if open == *was_open.peek() {
+                    return;
+                }
+                was_open.set(open);
+                if !open {
+                    nav.map.remove_layer(ALONG_LAYER);
+                    nav.along_places.set(Rc::new(Vec::new()));
+                    nav.end_overview();
+                }
+            }
+        });
         let kind = *nav.panel.read();
         let fuel = *nav.fuel.read();
         let picking = *nav.picking_stop.read();
@@ -1323,6 +1514,8 @@ impl Component for AlongPanel {
         let search = (kind == AlongKind::Place).then(|| {
             let mut picking_stop = nav.picking_stop;
             let mut panel = nav.panel;
+            let mut framing = nav.clone();
+            let insets = screen.insets;
             rect()
                 .vertical()
                 .width(Size::fill())
@@ -1343,6 +1536,13 @@ impl Component for AlongPanel {
                         .cursor(CursorIcon::Pointer)
                         .on_press(move |_: Event<PressEventData>| {
                             haptic(Haptic::Press);
+                            // The whole trip, to pick where along it.
+                            framing.frame_trip(
+                                insets,
+                                insets.bottom + BOTTOM_BAR_CLEARANCE,
+                                &[],
+                                true,
+                            );
                             panel.set(None);
                             picking_stop.set(true);
                         })
@@ -1378,6 +1578,8 @@ impl Component for AlongPanel {
             .layer(Layer::OverlayLevel(2))
             .padding(12.0f32)
             .corner_radius(16.0f32)
+            // Scrolled rows stay inside the card, not drawn over the map.
+            .overflow(Overflow::Clip)
             .background(theme::surface())
             .shadow((0.0f32, 2.0f32, 12.0f32, 0.0f32, Color::from_argb(70, 0, 0, 0)))
             .vertical()
@@ -1460,8 +1662,51 @@ const STOP_SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_mill
 impl Component for AlongList {
     fn render(&self) -> impl IntoElement {
         theme::use_theme();
+        let screen = use_screen();
         let nav = use_consume::<NavigationController>();
         let state = use_state(|| AlongLoad::Loading);
+        // Found: pinned on the map, which shows the whole trip with them — where along it each
+        // is — in the part the panel leaves (car parks: around the destination).
+        use_side_effect({
+            let mut nav = nav.clone();
+            let kind = self.kind;
+            move || {
+                let AlongLoad::Ready(places) = &*state.read() else {
+                    return;
+                };
+                let color = match kind {
+                    AlongKind::Fuel => Color::from_rgb(230, 124, 0),
+                    AlongKind::Charging => Color::from_rgb(24, 128, 56),
+                    AlongKind::Place | AlongKind::Parking => LINK,
+                };
+                let items = places
+                    .iter()
+                    .take(20)
+                    .enumerate()
+                    .map(|(index, place)| {
+                        MapItem::icon_lonlat(
+                            index as u64,
+                            place.lon,
+                            place.lat,
+                            IconGlyph::Dot,
+                            0.0,
+                            color,
+                            22.0,
+                        )
+                    })
+                    .collect();
+                nav.map.set_layer(MapLayer::new(ALONG_LAYER, items));
+                nav.along_places.set(Rc::new(places.iter().take(20).cloned().collect()));
+                if places.is_empty() {
+                    return;
+                }
+                let points: Vec<(f64, f64)> =
+                    places.iter().take(20).map(|place| (place.lon, place.lat)).collect();
+                let height = nav.map.viewport_size.peek().size.height;
+                let cover = BOTTOM_BAR_CLEARANCE + screen.insets.bottom + height * 0.5;
+                nav.frame_trip(screen.insets, cover, &points, kind != AlongKind::Parking);
+            }
+        });
         use_hook({
             let (kind, fuel, query, route, along, position, destination) = (
                 self.kind,

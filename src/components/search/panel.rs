@@ -279,6 +279,7 @@ impl Component for SearchPanel {
         use_sheet_reopens_at_half(sheet_state, places, transit);
         use_sheet_at_half_after_typing(sheet_state, input_focus);
         use_sheet_follows_picking(sheet_state, transit);
+        use_sheet_back_after_typing(sheet_state, transit);
         use_route_refit_on_settle(sheet_state, transit);
 
         // The listed results, pinned on the map (tapping one picks it, see `HomePage`).
@@ -712,6 +713,28 @@ fn use_sheet_at_half_after_typing(mut sheet: SheetState, focus: Memo<Focus>) {
 /// Picking a point on the map (phone): the sheet makes way for the map, down to its header,
 /// then comes back up — to the trips once both ends are set, else full height for typing an
 /// address.
+/// Typing in a planner field holds the sheet at full height (see `planning_typed`); done
+/// typing, it goes back to the height it had — whatever changed underneath meanwhile (picking
+/// on the map stopping, which raises it).
+fn use_sheet_back_after_typing(mut sheet: SheetState, transit: &TransitController) {
+    let mut before = use_state(|| None::<Detent>);
+    let (editing, from, to) = (transit.editing, transit.from, transit.to);
+    use_side_effect(move || {
+        let typing = editing.read().is_some();
+        let held = *before.peek();
+        match (typing, held) {
+            (true, None) => before.set(Some(sheet.peek_detent())),
+            (false, Some(detent)) => {
+                before.set(None);
+                // Both ends set: up to the routes found, at least to half height.
+                let both = from.peek().is_some() && to.peek().is_some();
+                sheet.set_detent(if both { detent.max(Detent::Half) } else { detent });
+            }
+            _ => {}
+        }
+    });
+}
+
 fn use_sheet_follows_picking(mut sheet: SheetState, transit: &TransitController) {
     let screen = use_consume::<Memo<Screen>>();
     let mut was_picking = use_state(|| false);

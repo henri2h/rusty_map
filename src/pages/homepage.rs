@@ -22,9 +22,10 @@ use crate::components::{
     map_view::use_remembered_view,
     navigation::{
         NavigationController,
+        along::AlongKind,
         ui::{
-            AlongPanel, NavigationBanner, NavigationBar, ParkingChip, RecenterChip, RoadPill,
-            SpeedPanel,
+            ALONG_LAYER, AlongPanel, NavigationBanner, NavigationBar, ParkingChip, RecenterChip,
+            RoadPill, SpeedPanel, TurnList,
         },
     },
     place::PlaceController,
@@ -143,7 +144,27 @@ impl Component for HomePage {
                         let mut places = places.clone();
                         let mut search = search.clone();
                         let mut transit = transit.clone();
+                        let along = navigation.clone();
                         move |(layer, item): (u64, u64)| {
+                            // A pin of the stop panel's list: the same as tapping its row.
+                            if layer == ALONG_LAYER {
+                                let mut nav = along.clone();
+                                let place = nav.along_places.peek().get(item as usize).cloned();
+                                if let Some(place) = place {
+                                    haptic(Haptic::Select);
+                                    let stop = Endpoint {
+                                        name: place.brand.clone().unwrap_or(place.name.clone()),
+                                        lat: place.lat,
+                                        lon: place.lon,
+                                    };
+                                    if *nav.panel.peek() == Some(AlongKind::Parking) {
+                                        nav.set_destination(stop);
+                                    } else {
+                                        nav.add_stop(stop);
+                                    }
+                                }
+                                return;
+                            }
                             if layer != FUEL_LAYER {
                                 return;
                             }
@@ -336,6 +357,7 @@ impl Component for HomePage {
             .child(RecenterChip {})
             .child(ParkingChip {})
             .child(AlongPanel {})
+            .child(TurnList {})
             .child(FavoritesPage {
                 map: controller,
                 places,
