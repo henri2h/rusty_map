@@ -111,7 +111,8 @@ impl Component for RoutePreview {
             let mut map = nav.map.clone();
             move || {
                 spawn(async move {
-                    let alternatives = profile == Profile::Car;
+                    // Valhalla's: driving and cycling.
+                    let alternatives = profile != Profile::Walk;
                     let waypoints =
                         Waypoints::new((from.lat, from.lon), &stops, (to.lat, to.lon));
                     match fetch_routes(profile, waypoints, options, alternatives).await
@@ -240,6 +241,10 @@ impl Component for RoutePreview {
                     (Some(RouteSource::Ign), Profile::Car) => {
                         ("Route: IGN Géoplateforme", IGN_SOURCE_URL)
                     }
+                    (Some(RouteSource::Valhalla), Profile::Bike) => (
+                        "Route: Valhalla (FOSSGIS) · © OpenStreetMap contributors · elevation: IGN",
+                        VALHALLA_SOURCE_URL,
+                    ),
                     (Some(RouteSource::Valhalla), _) => (
                         "Route: Valhalla (FOSSGIS) · © OpenStreetMap contributors",
                         VALHALLA_SOURCE_URL,

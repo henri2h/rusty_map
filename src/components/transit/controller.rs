@@ -148,7 +148,8 @@ pub struct TransitController {
     /// The planner opened for a destination before the device had a fix: the start becomes its
     /// position once one comes (see [`Self::start_here`]), unless set otherwise meanwhile.
     pub start_awaits_location: State<bool>,
-    /// What driving routes keep off (tolls, motorways, ferries): remembered between trips.
+    /// What driving routes keep off (tolls, motorways, ferries) and what rides are planned for
+    /// (bike, e-bike, hills, busy roads): remembered between trips.
     pub route_options: State<crate::components::navigation::route::RouteOptions>,
     /// The map, to draw and frame trips/journeys on it.
     pub map: MapController,

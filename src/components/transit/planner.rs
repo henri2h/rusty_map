@@ -14,7 +14,7 @@ use map_component::util::{tiles::background_delay, viewport::center_to_lonlat};
 use crate::components::{
     favorites::Favorites,
     navigation::{
-        route::{Profile, RouteOptions},
+        route::{BikeType, Profile, RouteOptions},
         ui::RoutePreview,
     },
     search::favorite_chip,
@@ -184,7 +184,11 @@ impl Component for Planner {
                     .into_element()
             }))
             .child(mode_tabs(mode_state, mode))
-            .maybe_child((mode == TravelMode::Car).then(|| avoid_chips(route_options)))
+            .maybe_child(match mode {
+                TravelMode::Car => Some(avoid_chips(route_options)),
+                TravelMode::Bike => Some(bike_chips(route_options)),
+                _ => None,
+            })
             // A walk, a ride or a drive leaves now: no departure time to pick.
             .maybe_child((mode == TravelMode::Transit).then(|| {
                 rect()
@@ -331,45 +335,54 @@ fn mode_tabs(mut state: State<TravelMode>, current: TravelMode) -> Element {
         .into_element()
 }
 
-/// Driving: what to keep off, as toggles — remembered, and the route re-planned on a change.
-fn avoid_chips(mut options: State<RouteOptions>) -> Element {
-    let current = *options.read();
-    let chip = |label_text: &'static str, on: bool, toggle: fn(&mut RouteOptions)| {
-        let (background, foreground, border) = if on {
-            (theme::accent_tint(), ACCENT, ACCENT)
-        } else {
-            (theme::surface(), theme::text_muted(), theme::divider())
-        };
-        rect()
-            .horizontal()
-            .cross_align(Alignment::Center)
-            .spacing(4.0)
-            .padding((tap_padding(4.0), 10.0))
-            .corner_radius(14.0f32)
-            .background(background)
-            .border(
-                Border::new()
-                    .fill(border)
-                    .width(1.0)
-                    .alignment(BorderAlignment::Inner),
-            )
-            .cursor(CursorIcon::Pointer)
-            .on_press(move |_: Event<PressEventData>| {
+/// One option of [`RouteOptions`] as a chip: `change` applied on a tap — remembered, and the
+/// route re-planned.
+fn option_chip(
+    mut options: State<RouteOptions>,
+    label_text: &'static str,
+    on: bool,
+    change: fn(&mut RouteOptions),
+) -> Element {
+    let (background, foreground, border) = if on {
+        (theme::accent_tint(), ACCENT, ACCENT)
+    } else {
+        (theme::surface(), theme::text_muted(), theme::divider())
+    };
+    rect()
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(4.0)
+        .padding((tap_padding(4.0), 10.0))
+        .corner_radius(14.0f32)
+        .background(background)
+        .border(
+            Border::new()
+                .fill(border)
+                .width(1.0)
+                .alignment(BorderAlignment::Inner),
+        )
+        .cursor(CursorIcon::Pointer)
+        .on_press(move |_: Event<PressEventData>| {
+            let mut next = *options.peek();
+            change(&mut next);
+            if next != *options.peek() {
                 haptic(Haptic::Toggle);
-                let mut next = *options.peek();
-                toggle(&mut next);
                 next.save();
                 options.set(next);
-            })
-            .maybe_child(on.then(|| icon(lucide::check(), foreground, 13.0).into_element()))
-            .child(
-                label()
-                    .text(label_text)
-                    .font_size(text_size(12.0))
-                    .color(foreground),
-            )
-            .into_element()
-    };
+            }
+        })
+        .maybe_child(on.then(|| icon(lucide::check(), foreground, 13.0).into_element()))
+        .child(
+            label()
+                .text(label_text)
+                .font_size(text_size(12.0))
+                .color(foreground),
+        )
+        .into_element()
+}
+
+/// A row of [`option_chip`]s behind a faint `title`.
+fn chip_row(title: &'static str, chips: Vec<Element>) -> Element {
     rect()
         .horizontal()
         .cross_align(Alignment::Center)
@@ -377,15 +390,59 @@ fn avoid_chips(mut options: State<RouteOptions>) -> Element {
         .margin((10.0f32, 0.0f32, 0.0f32, 2.0f32))
         .child(
             label()
-                .text("Avoid")
+                .text(title)
                 .font_size(text_size(12.0))
                 .color(theme::text_faint()),
         )
-        .child(chip("Tolls", current.avoid_tolls, |o| o.avoid_tolls = !o.avoid_tolls))
-        .child(chip("Motorways", current.avoid_motorways, |o| {
-            o.avoid_motorways = !o.avoid_motorways
-        }))
-        .child(chip("Ferries", current.avoid_ferries, |o| o.avoid_ferries = !o.avoid_ferries))
+        .children(chips)
+        .into_element()
+}
+
+/// Driving: what to keep off, as toggles.
+fn avoid_chips(options: State<RouteOptions>) -> Element {
+    let current = *options.read();
+    chip_row(
+        "Avoid",
+        vec![
+            option_chip(options, "Tolls", current.avoid_tolls, |o| o.avoid_tolls = !o.avoid_tolls),
+            option_chip(options, "Motorways", current.avoid_motorways, |o| {
+                o.avoid_motorways = !o.avoid_motorways
+            }),
+            option_chip(options, "Ferries", current.avoid_ferries, |o| {
+                o.avoid_ferries = !o.avoid_ferries
+            }),
+        ],
+    )
+}
+
+/// Cycling: the bike (one of the types, with or without assist), and what to keep off.
+fn bike_chips(options: State<RouteOptions>) -> Element {
+    let current = *options.read();
+    let kind = |bike: BikeType, change: fn(&mut RouteOptions)| {
+        option_chip(options, bike.label(), current.bike == bike, change)
+    };
+    rect()
+        .vertical()
+        .child(chip_row(
+            "Bike",
+            vec![
+                kind(BikeType::City, |o| o.bike = BikeType::City),
+                kind(BikeType::Road, |o| o.bike = BikeType::Road),
+                kind(BikeType::Mountain, |o| o.bike = BikeType::Mountain),
+                option_chip(options, "E-bike", current.ebike, |o| o.ebike = !o.ebike),
+            ],
+        ))
+        .child(chip_row(
+            "Avoid",
+            vec![
+                option_chip(options, "Hills", current.avoid_hills, |o| {
+                    o.avoid_hills = !o.avoid_hills
+                }),
+                option_chip(options, "Busy roads", current.avoid_busy_roads, |o| {
+                    o.avoid_busy_roads = !o.avoid_busy_roads
+                }),
+            ],
+        ))
         .into_element()
 }
 

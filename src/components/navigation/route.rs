@@ -4,10 +4,14 @@
 //! says which lanes to take (OSRM-style output, each step's lanes at its first intersection).
 //! Else IGN's, else Transitous'.
 //!
+//! Cycling: from the same Valhalla, with its bicycle costing — real instructions, alternatives,
+//! and the rider's [`RouteOptions`] (bike type, e-bike, hills, busy roads). IGN has no bicycle
+//! profile, so when Valhalla fails it's Transitous'.
+//!
 //! Walking: from IGN's Géoplateforme router (`bdtopo-valhalla`, pedestrian, shortest, as IGN's
 //! own Cartes app asks it): real turn-by-turn instructions on BD TOPO, France only.
 //!
-//! IGN has no bicycle profile, so bike routes, like walks abroad or when IGN fails, come from
+//! Walks abroad or when IGN fails, and rides when Valhalla does, come from
 //! Transitous' `plan`: with only
 //! `directModes=WALK`, `BIKE` or `CAR` (and no transit modes, so it doesn't search connections), its `direct` answer is the trip alone — one leg whose steps carry street names
 //! and their own paths but no turns (see `maneuvers`, which derives them from those paths).
@@ -105,7 +109,41 @@ pub struct Route {
     pub geometry: Option<String>,
 }
 
-/// What a driving route should keep off. Remembered between trips (see
+/// What kind of bike a ride is planned for: which surfaces suit it and how fast it goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum BikeType {
+    /// Upright, hybrid: tarmac and good gravel, ~18 km/h.
+    #[default]
+    City,
+    /// Thin tyres: tarmac only, ~25 km/h.
+    Road,
+    /// Anything, slower on the road, ~16 km/h.
+    Mountain,
+}
+
+impl BikeType {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::City => "City",
+            Self::Road => "Road",
+            Self::Mountain => "Mountain",
+        }
+    }
+
+    /// Valhalla's `bicycle_type`.
+    fn valhalla(self) -> &'static str {
+        match self {
+            Self::City => "Hybrid",
+            Self::Road => "Road",
+            Self::Mountain => "Mountain",
+        }
+    }
+}
+
+/// An e-bike's assist cuts out at 25 km/h (EU): it cruises near this, km/h, whatever the bike.
+const EBIKE_SPEED_KMH: f64 = 22.0;
+
+/// What a drive should keep off, and what a ride is planned for. Remembered between trips (see
 /// [`RouteOptions::load`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct RouteOptions {
@@ -115,6 +153,16 @@ pub struct RouteOptions {
     pub avoid_motorways: bool,
     #[serde(default)]
     pub avoid_ferries: bool,
+    #[serde(default)]
+    pub bike: BikeType,
+    /// Riding with assist: faster, and climbs matter less.
+    #[serde(default)]
+    pub ebike: bool,
+    #[serde(default)]
+    pub avoid_hills: bool,
+    /// Keep to cycle paths and quiet streets, even at a detour.
+    #[serde(default)]
+    pub avoid_busy_roads: bool,
 }
 
 impl RouteOptions {
@@ -161,6 +209,33 @@ impl RouteOptions {
             auto.insert("use_ferry".into(), 0.0.into());
         }
         serde_json::json!({ "auto": auto })
+    }
+
+    /// Valhalla's `costing_options` for a bike. Its defaults are 0.5 for hills and roads, and
+    /// the bike type's own speed.
+    fn valhalla_bicycle(&self) -> serde_json::Value {
+        let mut bicycle = serde_json::Map::new();
+        bicycle.insert("bicycle_type".into(), self.bike.valhalla().into());
+        let use_hills = match (self.avoid_hills, self.ebike) {
+            (true, _) => 0.1,
+            // The motor does the climbing: no long way round a hill.
+            (false, true) => 0.9,
+            (false, false) => 0.5,
+        };
+        bicycle.insert("use_hills".into(), use_hills.into());
+        if self.avoid_busy_roads {
+            bicycle.insert("use_roads".into(), 0.1.into());
+        }
+        if self.ebike {
+            // A road bike's own 25 km/h is already above what the assist adds.
+            let own = match self.bike {
+                BikeType::Road => 25.0,
+                BikeType::City => 18.0,
+                BikeType::Mountain => 16.0,
+            };
+            bicycle.insert("cycling_speed".into(), f64::max(own, EBIKE_SPEED_KMH).into());
+        }
+        serde_json::json!({ "bicycle": bicycle })
     }
 }
 
@@ -235,8 +310,8 @@ impl Waypoints {
     }
 }
 
-/// The `profile` route through `waypoints`: driving, Valhalla's (else IGN's); walking IGN's;
-/// else (and as the last resort) Transitous'.
+/// The `profile` route through `waypoints`: driving, Valhalla's (else IGN's); cycling,
+/// Valhalla's; walking IGN's; else (and as the last resort) Transitous'.
 pub async fn fetch_route(
     profile: Profile,
     waypoints: Waypoints,
@@ -247,7 +322,7 @@ pub async fn fetch_route(
 }
 
 /// [`fetch_route`], with up to two alternatives after the best route when `alternatives`
-/// (driving, from Valhalla, without stops). Never empty.
+/// (driving or cycling, from Valhalla, without stops). Never empty.
 pub async fn fetch_routes(
     profile: Profile,
     waypoints: Waypoints,
@@ -257,12 +332,14 @@ pub async fn fetch_routes(
     if waypoints.places.len() < 2 {
         return Err(FetchError::InvalidData);
     }
-    if profile == Profile::Car {
+    if profile != Profile::Walk {
         let alternatives = alternatives && waypoints.places.len() == 2;
-        match fetch_valhalla(&waypoints, options, alternatives).await {
+        match fetch_valhalla(profile, &waypoints, options, alternatives).await {
             Ok(routes) if !routes.is_empty() => return Ok(routes),
-            Ok(_) => log::info!("[navigation] Valhalla found no route, asking IGN"),
-            Err(err) => log::info!("[navigation] Valhalla route unavailable ({err:?}), asking IGN"),
+            Ok(_) => log::info!("[navigation] Valhalla found no {profile:?} route, asking further"),
+            Err(err) => {
+                log::info!("[navigation] Valhalla {profile:?} route unavailable ({err:?}), asking further")
+            }
         }
     }
     // Leg by leg, then joined: neither IGN nor Transitous takes stops.
@@ -515,7 +592,9 @@ fn parse_ign(json: IgnRouteJson, profile: Profile) -> Option<Route> {
     })
 }
 
+/// `profile`: driving or cycling.
 async fn fetch_valhalla(
+    profile: Profile,
     waypoints: &Waypoints,
     options: RouteOptions,
     alternatives: bool,
@@ -526,10 +605,14 @@ async fn fetch_valhalla(
         .map(|(lat, lon)| serde_json::json!({ "lat": lat, "lon": lon }))
         .collect();
     let stop_names = waypoints.stop_names.clone();
+    let (costing, costing_options) = match profile {
+        Profile::Bike => ("bicycle", options.valhalla_bicycle()),
+        _ => ("auto", options.valhalla_costing()),
+    };
     let mut request = serde_json::json!({
         "locations": locations,
-        "costing": "auto",
-        "costing_options": options.valhalla_costing(),
+        "costing": costing,
+        "costing_options": costing_options,
         "format": "osrm",
         "units": "kilometers",
     });
@@ -552,18 +635,17 @@ async fn fetch_valhalla(
             log::warn!("[navigation] unexpected Valhalla response: {err}");
             FetchError::InvalidData
         })?;
-        Ok(parse_valhalla(json, &stop_names))
+        Ok(parse_valhalla(json, profile, &stop_names))
     })
     .await
 }
 
-/// `route` with its speed limits, when it's a Valhalla route without them yet. A bonus: a
-/// route without them still guides, so failing leaves it as it was.
+/// `route` with its speed limits, when it's a Valhalla driving route without them yet. A bonus:
+/// a route without them still guides, so failing leaves it as it was.
 pub async fn with_speed_limits(mut route: Route) -> Route {
-    let Some(geometry) = route
-        .geometry
-        .clone()
-        .filter(|geometry| !geometry.is_empty() && route.speed_limits.is_empty())
+    let Some(geometry) = route.geometry.clone().filter(|geometry| {
+        route.profile == Profile::Car && !geometry.is_empty() && route.speed_limits.is_empty()
+    })
     else {
         return route;
     };
@@ -744,14 +826,21 @@ pub fn signpost(destinations: &str) -> Option<String> {
 
 /// Every route in a Valhalla answer: the best, then its alternatives. `stop_names` name the
 /// stops between its legs.
-fn parse_valhalla(json: OsrmJson, stop_names: &[String]) -> Vec<Route> {
+fn parse_valhalla(json: OsrmJson, profile: Profile, stop_names: &[String]) -> Vec<Route> {
     json.routes
         .into_iter()
-        .filter_map(|route| parse_valhalla_route(route, stop_names))
+        .filter_map(|route| parse_valhalla_route(route, profile, stop_names))
         .collect()
 }
 
-fn parse_valhalla_route(route: OsrmRouteJson, stop_names: &[String]) -> Option<Route> {
+fn parse_valhalla_route(
+    route: OsrmRouteJson,
+    profile: Profile,
+    stop_names: &[String],
+) -> Option<Route> {
+    // Lanes, signposts and exit numbers are for drivers: a bike keeps right and leaves no
+    // motorway.
+    let driving = profile == Profile::Car;
     let geometry = (!route.geometry.is_empty()).then(|| route.geometry.clone());
     let last_leg = route.legs.len().saturating_sub(1);
     let steps: Vec<GivenStep> = route
@@ -768,6 +857,7 @@ fn parse_valhalla_route(route: OsrmRouteJson, stop_names: &[String]) -> Option<R
             let lanes = step
                 .intersections
                 .first()
+                .filter(|_| driving)
                 .map(|intersection| {
                     intersection
                         .lanes
@@ -800,10 +890,11 @@ fn parse_valhalla_route(route: OsrmRouteJson, stop_names: &[String]) -> Option<R
                 },
                 exit: step.maneuver.exit,
                 lanes,
-                towards: step.destinations.as_deref().and_then(signpost),
+                towards: step.destinations.as_deref().filter(|_| driving).and_then(signpost),
                 exit_number: step
                     .exits
                     .as_deref()
+                    .filter(|_| driving)
                     .and_then(|exits| exits.split(';').next())
                     .map(|exit| exit.trim().to_string())
                     .filter(|exit| !exit.is_empty()),
@@ -827,7 +918,7 @@ fn parse_valhalla_route(route: OsrmRouteJson, stop_names: &[String]) -> Option<R
         *along.last()?
     };
     Some(Route {
-        profile: Profile::Car,
+        profile,
         points,
         along,
         distance_m,
