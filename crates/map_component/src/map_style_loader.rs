@@ -27,6 +27,17 @@ const TILEJSON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// same schema; `style` keeps the style's own source (data.gouv.fr, whole planet).
 const TILE_URL_ENV: &str = "RUSTY_MAP_TILE_URL";
 
+/// What night mode draws while the dark style is still loading: just dark-matter's near-black
+/// background. The built-in default style is a day one, and showing it first made the map flash
+/// bright at night on launch.
+pub fn dark_placeholder() -> StyleSpec {
+    let mut placeholder = style::default::default_style();
+    placeholder.layers = vec![style::StyleLayer::Background(style::BgLayer {
+        color: freya::engine::prelude::Color::from_rgb(12, 12, 12),
+    })];
+    placeholder
+}
+
 /// Fetches (with a permanent disk cache, like tiles) and parses the real style at [`STYLE_URL`],
 /// falling back to `style::default::default_style()` on any network or parse error. A cached copy
 /// that fails to parse is deleted and refetched once — a corrupt cache file must not permanently

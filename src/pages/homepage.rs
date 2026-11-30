@@ -61,12 +61,13 @@ impl Component for HomePage {
         let navigating = *navigating.read();
         let favorites = Favorites::new();
         use_provide_context(move || favorites);
+        // The saved view first: the Auto theme tells night from day where the map is.
+        use_remembered_view(&controller);
         crate::components::theme::use_map_theme(&controller);
         let chargers = Chargers::new();
         let chargers_on = *chargers.enabled.read();
         let fuel_stations = FuelStations::new();
         let fuel_on = *fuel_stations.enabled.read();
-        use_remembered_view(&controller);
         use_provide_screen(controller.viewport_size);
         let layers_open = use_state(|| false);
         let settings_open = use_state(|| false);

@@ -210,6 +210,12 @@ impl Component for MapComponent {
                         util::labels::set_dark(true);
                         dark
                     }
+                    // Dark style not in yet: a dark blank, never the day style, or the map
+                    // flashes bright at night.
+                    (true, None) => {
+                        util::labels::set_dark(true);
+                        Arc::new(map_style_loader::dark_placeholder())
+                    }
                     _ => {
                         util::labels::set_dark(false);
                         base_style.borrow().clone()
@@ -252,10 +258,13 @@ impl Component for MapComponent {
                 // Read to re-style on a change too: `restyle` peeks it.
                 let _ = *bikes.read();
                 let night_on = *night.read();
-                if std::mem::take(&mut first_run) {
+                let first = std::mem::take(&mut first_run);
+                if first && !(night_on && night_style.borrow().is_none()) {
                     return;
                 }
                 if night_on && night_style.borrow().is_none() {
+                    // Dark at once, rather than the default day style until the real one is in.
+                    restyle(transit_on);
                     let restyle = restyle.clone();
                     let night_style = night_style.clone();
                     spawn(async move {
@@ -340,13 +349,15 @@ impl Component for MapComponent {
             let sheet_slot = sprite_sheet.clone();
             let mut sheet_state = self.controller.sprites;
             spawn(async move {
-                let loaded = Arc::new(load_style().await);
-                *base_style.borrow_mut() = loaded.clone();
-                // Night from the start (asked for before any style was in): its style too.
+                // Night from the start (asked for before any style was in): the dark style
+                // first, so the day one is never drawn.
                 if *night.peek() && night_style.borrow().is_none() {
                     let dark = Arc::new(load_style_at(NIGHT_STYLE_URL).await);
                     *night_style.borrow_mut() = Some(dark);
+                    restyle(*transit.peek());
                 }
+                let loaded = Arc::new(load_style().await);
+                *base_style.borrow_mut() = loaded.clone();
                 restyle(*transit.peek());
 
                 // Sprite sheet URL comes from the style too — fetch it now that we know it,
