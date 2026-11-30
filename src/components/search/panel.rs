@@ -35,6 +35,7 @@ use crate::{
     components::{
         charging::ChargerLive,
         favorites::{Favorite, Favorites},
+        navigation::NavigationController,
         panoramax::StreetPhotos,
         place::{PlaceController, SelectedPlace, humanize},
         poi_icon::poi_icon,
@@ -284,13 +285,19 @@ impl Component for SearchPanel {
         use_sheet_back_after_typing(sheet_state, transit);
         use_route_refit_on_settle(sheet_state, transit);
 
-        // The listed results, pinned on the map (tapping one picks it, see `HomePage`).
+        // The listed results, pinned on the map (tapping one picks it, see `HomePage`). Not
+        // while planning or guiding: the pins would crowd the trip, and the list itself stays
+        // for Back.
+        let navigation = use_consume::<NavigationController>();
         use_side_effect({
             let (results, mut map) = (search.results, map.clone());
+            let (planner_open, session) = (transit.planner_open, navigation.session);
             move || {
+                let hidden = *planner_open.read() || session.read().is_some();
                 let markers: Vec<MapMarker> = results
                     .read()
                     .iter()
+                    .filter(|_| !hidden)
                     .enumerate()
                     .map(|(index, result)| {
                         MapMarker::from_lonlat(index as u64, result.lon, result.lat, PIN)
@@ -1326,9 +1333,29 @@ pub fn pick_result(
     places: &mut PlaceController,
     search: &mut SearchController,
 ) {
-    fly_to(map, result.lat, result.lon);
+    fly_to_zoom(map, result.lat, result.lon, result_zoom(result));
     search.reset(result.title().to_string());
     places.select_search_result(result, map.platform.clone());
+}
+
+/// How close to show `result`: street level for a place or an address, wider for a town or a
+/// region, so picking "Dijon" shows the town rather than one street of it.
+fn result_zoom(result: &SearchResult) -> f32 {
+    if !matches!(result.osm_key.as_str(), "place" | "boundary") {
+        return RESULT_ZOOM;
+    }
+    match result.category.as_str() {
+        "country" => 5.0,
+        "state" | "region" => 7.0,
+        "province" | "county" => 9.0,
+        // Any level from a région to a canton: a middle view.
+        "administrative" | "political" => 10.0,
+        "city" | "municipality" | "island" => 12.0,
+        "town" => 13.0,
+        "village" | "borough" | "suburb" | "quarter" => 14.0,
+        "hamlet" | "neighbourhood" | "isolated_dwelling" | "locality" => 15.0,
+        _ => RESULT_ZOOM,
+    }
 }
 
 /// Colour of the search result pins on the map.
@@ -1337,9 +1364,14 @@ const PIN: Color = Color::from_rgb(234, 67, 53);
 /// Centres the map on (`lat`, `lon`) at street level (capped by the style's max zoom), in the
 /// part of the map the drawer leaves visible — the callers all open the drawer.
 pub fn fly_to(map: &MapController, lat: f64, lon: f64) {
+    fly_to_zoom(map, lat, lon, RESULT_ZOOM);
+}
+
+/// [`fly_to`] at `zoom` (still capped by the style's max zoom).
+fn fly_to_zoom(map: &MapController, lat: f64, lon: f64, zoom: f32) {
+    let target_zoom = zoom.min(max_zoom_ui(map.style.borrow().max_real_zoom));
     let (mut center, mut zoom) = (map.center, map.zoom);
     let max_real_zoom = map.style.borrow().max_real_zoom;
-    let target_zoom = RESULT_ZOOM.min(max_zoom_ui(max_real_zoom));
     // `lonlat_to_center` alone would put the target at the viewport's top-left corner (that's
     // what `center` actually anchors — see `Viewport`'s own doc comment), not its visual
     // middle. Shift by the free area's middle in pixels, converted through the same
@@ -1808,6 +1840,21 @@ fn place_details(
                 },
             ));
         }
+        // Directions and Save come first and the rest after: they show before the details
+        // load, and a tap aimed at them must still land on them once Call, Website and Share
+        // arrive.
+        if let Some(favorite) = favorite.clone() {
+            actions.push(action_button(
+                if saved {
+                    lucide::star_off()
+                } else {
+                    lucide::star()
+                },
+                if saved { "Saved" } else { "Save" },
+                false,
+                move || favorites.toggle(favorite.clone()),
+            ));
+        }
         if let Some(phone) = phone {
             actions.push(action_button(lucide::phone(), "Call", false, move || {
                 crate::mobile::open_url(format!("tel:{phone}"))
@@ -1821,18 +1868,6 @@ fn place_details(
                 move || crate::mobile::open_url(url.clone()),
             ));
         }
-        if let Some(favorite) = favorite.clone() {
-            actions.push(action_button(
-                if saved {
-                    lucide::star_off()
-                } else {
-                    lucide::star()
-                },
-                if saved { "Saved" } else { "Save" },
-                false,
-                move || favorites.toggle(favorite.clone()),
-            ));
-        }
         if let Some(url) = osm_link {
             let name = title.clone();
             actions.push(action_button(
@@ -1843,6 +1878,11 @@ fn place_details(
                     share(&name, &url);
                 },
             ));
+        }
+        // Empty slots up to the usual four keep each button's width the same with or without
+        // the details.
+        while actions.len() < 4 {
+            actions.push(rect().width(Size::flex(1.0)).into_element());
         }
         body.push(
             rect()
