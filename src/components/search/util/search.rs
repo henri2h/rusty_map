@@ -323,7 +323,53 @@ async fn photon(params: Vec<(&str, String)>) -> Result<Vec<SearchResult>, FetchE
     let parsed: PhotonResponse =
         serde_json::from_str(&text).map_err(|_| FetchError::InvalidData)?;
 
-    Ok(parsed.features.into_iter().map(to_result).collect())
+    Ok(collapse_duplicates(
+        parsed.features.into_iter().map(to_result).collect(),
+    ))
+}
+
+/// Same-named results closer than this are one place mapped several times (a station and its
+/// platforms, a stop on each side of the road).
+const DUPLICATE_M: f64 = 150.0;
+
+/// How much a result is worth keeping over a same-named one nearby: the settlement itself over
+/// its boundary relation, a station over its stops and platforms, a result with an address over
+/// one without.
+fn meaning(result: &SearchResult) -> i32 {
+    let kind = match (result.osm_key.as_str(), result.category.as_str()) {
+        ("place", _) => 30,
+        ("boundary", _) => -10,
+        ("railway", "station") => 20,
+        ("railway", "halt") => 15,
+        ("railway", _) | ("public_transport", _) | ("highway", "bus_stop") => 0,
+        _ => 10,
+    };
+    kind + i32::from(result.display_name.contains(','))
+}
+
+/// Drops the duplicates among same-named results (see [`DUPLICATE_M`]), keeping the most
+/// meaningful of each group where it stood; a boundary relation also goes when a settlement of
+/// that name is listed, since its centroid is not where anyone means to go and it takes the
+/// town's place in the short lists.
+fn collapse_duplicates(results: Vec<SearchResult>) -> Vec<SearchResult> {
+    let same_name = |a: &SearchResult, b: &SearchResult| {
+        !a.name.is_empty() && a.name.to_lowercase() == b.name.to_lowercase()
+    };
+    let mut kept: Vec<SearchResult> = Vec::with_capacity(results.len());
+    for result in results {
+        let twin = kept.iter().position(|other| {
+            same_name(other, &result)
+                && (distance_m(other.lat, other.lon, result.lat, result.lon) < DUPLICATE_M
+                    || (other.osm_key == "boundary" && result.osm_key == "place")
+                    || (other.osm_key == "place" && result.osm_key == "boundary"))
+        });
+        match twin {
+            Some(i) if meaning(&result) > meaning(&kept[i]) => kept[i] = result,
+            Some(_) => {}
+            None => kept.push(result),
+        }
+    }
+    kept
 }
 
 /// Only the [Photon GeoJSON response](https://photon.komoot.io/) fields this app uses.
