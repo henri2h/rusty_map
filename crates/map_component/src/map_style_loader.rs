@@ -2,7 +2,9 @@ use serde::Deserialize;
 
 use crate::style::{self, StyleSpec};
 
-use super::util::tiles::{fetch_text_cached, invalidate_text_cache};
+use super::util::tiles::{
+    fetch_text_cached, fetch_text_fresh, invalidate_text_cache, prune_tile_builds,
+};
 
 /// The map's style JSON. Its own `sources`/`sprite` fields (not any hardcoded URL here) drive
 /// which tile source and sprite sheet get fetched — see [`resolve_style`].
@@ -14,6 +16,12 @@ pub const NIGHT_STYLE_URL: &str =
 /// The app's own tiles (`tools/tiles`): the OpenMapTiles schema the style expects plus the
 /// `transit_lines` and `poi_details` layers. France only.
 const TILE_URL: &str = "https://map.carnot.cc/rusty_map/{z}/{x}/{y}";
+
+/// [`TILE_URL`]'s TileJSON, which tells the tiles' build (see [`own_tiles_build`]).
+const TILEJSON_URL: &str = "https://map.carnot.cc/rusty_map";
+
+/// How long launch waits for [`TILEJSON_URL`] before going on with the copy it has.
+const TILEJSON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Environment variable overriding [`TILE_URL`] with another `…/{z}/{x}/{y}…` template in the
 /// same schema; `style` keeps the style's own source (data.gouv.fr, whole planet).
@@ -102,7 +110,16 @@ async fn resolve_style(parsed: style::parser::ParsedStyle) -> StyleSpec {
             log::info!("[style] tiles from {TILE_URL_ENV}: {url}");
             (url, None)
         }
-        _ => (TILE_URL.to_string(), tiles_template),
+        _ => {
+            // Tagged with the tiles' build: a rebuilt map (new data, new layers) caches apart
+            // from the old one instead of hiding behind it wherever the map was seen before.
+            let template = match own_tiles_build().await {
+                Some(build) => format!("{TILE_URL}?v={build}"),
+                None => TILE_URL.to_string(),
+            };
+            prune_tile_builds(template.clone()).await;
+            (template, tiles_template)
+        }
     };
 
     StyleSpec {
@@ -120,6 +137,42 @@ async fn resolve_style(parsed: style::parser::ParsedStyle) -> StyleSpec {
         icon_min_zoom: crate::util::labels::ICON_MIN_ZOOM,
         pick_transit_lines: false,
     }
+}
+
+/// A short tag for the build of the app's own tiles, from their TileJSON (fresh when the server
+/// answers, else the copy from the last time it did): the OSM data it was made from, the
+/// layers it has, and the Planetiler that made it. `None` without any copy (first launch
+/// offline).
+async fn own_tiles_build() -> Option<String> {
+    let json = fetch_text_fresh(TILEJSON_URL.to_string(), TILEJSON_TIMEOUT).await.ok()?;
+    let tilejson: serde_json::Value = serde_json::from_str(&json).ok()?;
+    let field = |key: &str| tilejson.get(key).map(|value| value.to_string()).unwrap_or_default();
+    let mut layers: Vec<String> = tilejson
+        .get("vector_layers")
+        .and_then(serde_json::Value::as_array)
+        .map(|layers| {
+            layers
+                .iter()
+                .filter_map(|layer| Some(layer.get("id")?.as_str()?.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    layers.sort();
+    let identity = [
+        field("planetiler:osm:osmosisreplicationseq"),
+        field("planetiler:osm:osmosisreplicationtime"),
+        field("planetiler:githash"),
+        field("version"),
+        layers.join(","),
+    ]
+    .join("|");
+    // FNV-1a: the same tag on every run and Rust version, unlike `DefaultHasher`.
+    let hash = identity.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let build = format!("{:08x}", hash >> 32);
+    log::info!("[style] own tiles build {build}");
+    Some(build)
 }
 
 /// The [TileJSON spec](https://github.com/mapbox/tilejson-spec) fields this app needs — fixed

@@ -206,7 +206,18 @@ async fn fetch_tile_io(
         .replace("{z}", &z.to_string())
         .replace("{x}", &x.to_string())
         .replace("{y}", &y.to_string());
-    let data = http_get(&url).await?;
+    let data = match http_get(&url).await {
+        Ok(data) => data,
+        // Offline (or the server down): the same tile from the previous build of the tiles, if
+        // it was ever fetched — a map a build behind beats none (see `prune_tile_builds`).
+        Err(err @ (FetchError::Network(_) | FetchError::Http(_))) => {
+            return match stale_tile(tile_url_template, key).await {
+                Some(data) => Ok((data, true)),
+                None => Err(err),
+            };
+        }
+        Err(err) => return Err(err),
+    };
     if data.is_empty() {
         return Err(FetchError::NoData);
     }
@@ -312,6 +323,36 @@ pub async fn fetch_bytes_cached(url: String) -> Result<Bytes, FetchError> {
     .unwrap_or(Err(FetchError::TaskFailed))
 }
 
+/// `url`'s text from the network when it answers within `timeout`, refreshing the cached copy;
+/// else the cached copy (offline, or slow). For what must follow the server's changes — the
+/// tiles' TileJSON, whose build it tells — where [`fetch_text_cached`] would keep the first copy
+/// forever.
+pub async fn fetch_text_fresh(url: String, timeout: std::time::Duration) -> Result<String, FetchError> {
+    let bytes = on_background(async move {
+        let path = text_cache_path(&url);
+        let fetched = client().get(&url).timeout(timeout).send().await;
+        if let Ok(response) = fetched
+            && response.status().is_success()
+            && let Ok(data) = response.bytes().await
+        {
+            if let Some(path) = &path {
+                write_cache_file(path, &data).await;
+            }
+            return Ok(data);
+        }
+        match &path {
+            Some(path) => tokio::fs::read(path)
+                .await
+                .map(Bytes::from)
+                .map_err(|_| FetchError::NoData),
+            None => Err(FetchError::NoData),
+        }
+    })
+    .await
+    .unwrap_or(Err(FetchError::TaskFailed))?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| FetchError::InvalidData)
+}
+
 /// Deletes `url`'s cached copy (see [`fetch_text_cached`]) so the next fetch goes to the network
 /// — used when a cached style fails to parse, which must not permanently pin the fallback style.
 pub async fn invalidate_text_cache(url: String) {
@@ -380,8 +421,19 @@ fn tile_cache_path(tile_url_template: &str, (z, x, y): TileKey) -> Option<PathBu
 
 /// Readable directory name for a tile source: its URL template minus the scheme and the
 /// `{z}/{x}/{y}` part, with path-hostile characters flattened — e.g.
-/// `openmaptiles.data.gouv.fr_data_planet-vector`.
+/// `openmaptiles.data.gouv.fr_data_planet-vector`. A query after the tile's place (the build tag
+/// the app's own tiles carry, see `map_style_loader`) is kept, so each build caches apart:
+/// `map.carnot.cc_rusty_map_v_1a2b3c4d`.
 fn source_dir_name(tile_url_template: &str) -> String {
+    let base = source_base_name(tile_url_template);
+    match tile_url_template.split_once("{y}").and_then(|(_, rest)| rest.split_once('?')) {
+        Some((_, query)) => format!("{base}_{}", flatten_path_chars(query, &['.', '-'])),
+        None => base,
+    }
+}
+
+/// [`source_dir_name`] without the build: what every build of a source's cache starts with.
+fn source_base_name(tile_url_template: &str) -> String {
     let base = tile_url_template
         .split_once("://")
         .map_or(tile_url_template, |(_, rest)| rest);
@@ -391,6 +443,60 @@ fn source_dir_name(tile_url_template: &str) -> String {
         .unwrap_or(base)
         .trim_end_matches('/');
     flatten_path_chars(base, &['.', '-'])
+}
+
+/// The cache folders of a tile source's other builds than `tile_url_template`'s, newest first.
+fn other_builds(tile_url_template: &str) -> Vec<PathBuf> {
+    let Some(root) = dirs::cache_dir().map(|dir| dir.join("rusty_map").join("tiles")) else {
+        return Vec::new();
+    };
+    let (current, base) = (source_dir_name(tile_url_template), source_base_name(tile_url_template));
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut builds: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name != current && (name == base || name.starts_with(&format!("{base}_v_")))
+        })
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    builds.sort_by(|a, b| b.0.cmp(&a.0));
+    builds.into_iter().map(|(_, path)| path).collect()
+}
+
+/// The tile `key` as an earlier build of the source cached it, if any.
+async fn stale_tile(tile_url_template: &str, (z, x, y): TileKey) -> Option<Bytes> {
+    for build in other_builds(tile_url_template) {
+        let path = build.join(z.to_string()).join(x.to_string()).join(format!("{y}.mvt"));
+        if let Ok(data) = tokio::fs::read(path).await {
+            return Some(Bytes::from(data));
+        }
+    }
+    None
+}
+
+/// A new build of the tiles caches apart from the earlier ones: the newest earlier build is
+/// kept, for offline use where the new one hasn't been fetched yet (see [`stale_tile`]); older
+/// ones are deleted.
+pub async fn prune_tile_builds(tile_url_template: String) {
+    on_blocking_pool(move || {
+        let current = dirs::cache_dir().map(|dir| {
+            dir.join("rusty_map").join("tiles").join(source_dir_name(&tile_url_template))
+        });
+        // Nothing of this build yet: the newest earlier one is still the one in use offline,
+        // and stays; it's the next build's turn to prune it.
+        if current.is_some_and(|current| !current.exists()) {
+            return;
+        }
+        for old in other_builds(&tile_url_template).into_iter().skip(1) {
+            log::info!("[tiles] deleting an old build's cache: {}", old.display());
+            let _ = std::fs::remove_dir_all(old);
+        }
+    })
+    .await;
 }
 
 pub fn client() -> &'static Client {
