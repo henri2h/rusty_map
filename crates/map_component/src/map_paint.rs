@@ -301,9 +301,18 @@ pub fn paint_map(
     // Trip/journey overlay: over the tiles, under the labels so stop and street names stay
     // readable. Placed on screen point by point (turned with the map), not under the canvas
     // turn: its stop rings stay round, and its widths screen-sized.
-    if let Some(overlay) = route_overlay {
-        crate::overlay::draw_overlay(canvas_of(context), overlay, &viewport);
-    }
+    // Its paths on screen go on to the label pass, which draws street names along them to
+    // read on the line.
+    let route_bands = route_overlay
+        .map(|overlay| {
+            crate::overlay::draw_overlay(
+                canvas_of(context),
+                overlay,
+                &viewport,
+                (context.size.width, context.size.height),
+            )
+        })
+        .unwrap_or_default();
 
     // Label pass: screen-space text over the finished tiles. `drop(cache)` first — the pass
     // doesn't need the tile cache, and holding the borrow would be a needless hazard.
@@ -401,6 +410,7 @@ pub fn paint_map(
             })
             .into_iter()
             .collect::<Vec<_>>(),
+        &route_bands,
     );
     // Fades in flight need further frames — keep repainting until they settle (opacities clamp,
     // so this always terminates).

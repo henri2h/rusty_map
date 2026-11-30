@@ -13,7 +13,7 @@ mod fonts;
 use std::time;
 
 use freya::engine::prelude::{
-    Canvas, Font, Image, Paint, PaintStyle, Rect, SamplingOptions, TextBlob,
+    Canvas, Color, Font, Image, Paint, PaintStyle, Rect, SamplingOptions, TextBlob,
 };
 use rustc_hash::FxHashSet;
 
@@ -129,6 +129,62 @@ pub struct IconCandidate<'a> {
 /// Optional per-frame symbol visibility predicate (layer + feature properties); the future
 /// search filter sets this and requests a redraw.
 pub type SymbolFilter = dyn Fn(&SymbolLayer, &Properties) -> bool;
+
+/// The host's route overlay on screen (one per drawn path), so street names lying along it can
+/// be drawn to read on it: the overlay goes under the labels, and a street name in the style's
+/// own colours (dark grey on a black halo at night) was lost on the bright route line.
+pub struct RouteBand {
+    /// Screen-space segments, only those near the screen.
+    pub segments: Vec<[(f32, f32); 2]>,
+    /// Half the path's drawn width, its casing included, px.
+    pub half_width: f32,
+    /// The path's colour; names on it get a dark shade of it as their halo.
+    pub color: Color,
+}
+
+/// How far (px) past a route band's edge a street name's anchor still counts as on it: the
+/// route's geometry (the router's own road data) and the tiles' streets differ by a few metres.
+const ROUTE_LABEL_SLACK_PX: f32 = 6.0;
+/// Most a street name's direction may differ from the route's there (sine of ~25°) for it to
+/// lie along the route rather than cross it.
+const ROUTE_LABEL_MAX_SIN: f32 = 0.42;
+/// Halo width of a street name drawn on the route: wider than the styles' road names (≈1 px)
+/// so the white letters keep a dark edge against both the route and the map beside it.
+const ROUTE_LABEL_HALO_WIDTH: f32 = 1.8;
+
+/// The halo colour for a line label at `(x, y)` running at `angle` (screen space) when it lies
+/// along one of `route`'s bands — the topmost one, drawn last — else `None`. A dark shade of the
+/// band's colour under white text, as navigation apps label the street a route follows: it reads
+/// on the line, and on the map where the text runs past the route's end.
+fn route_halo(route: &[RouteBand], x: f32, y: f32, angle: f32) -> Option<Color> {
+    let (sin, cos) = angle.sin_cos();
+    route.iter().rev().find_map(|band| {
+        let reach = band.half_width + ROUTE_LABEL_SLACK_PX;
+        band.segments
+            .iter()
+            .any(|&[(x0, y0), (x1, y1)]| {
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let length_sq = dx * dx + dy * dy;
+                if length_sq <= f32::EPSILON {
+                    return false;
+                }
+                let t = (((x - x0) * dx + (y - y0) * dy) / length_sq).clamp(0.0, 1.0);
+                let (px, py) = (x0 + dx * t - x, y0 + dy * t - y);
+                // The cross product of the two directions is the sine between them; its
+                // absolute value ignores which way along the street the text reads.
+                px * px + py * py <= reach * reach
+                    && (dx * sin - dy * cos).abs() <= ROUTE_LABEL_MAX_SIN * length_sq.sqrt()
+            })
+            .then(|| {
+                let shade = |channel: u8| (channel as f32 * 0.45).round() as u8;
+                Color::from_rgb(
+                    shade(band.color.r()),
+                    shade(band.color.g()),
+                    shade(band.color.b()),
+                )
+            })
+    })
+}
 
 /// A normalized tile-local position inside the tile proper, not its buffer.
 pub fn in_tile(x: f32, y: f32) -> bool {
@@ -454,6 +510,9 @@ pub fn draw_labels(
     // Screen areas no label or icon may cover (the user's location dot): they're drawn over the
     // labels, which would otherwise show half-hidden under them.
     keep_clear: &[Rect],
+    // The route overlay under the labels: street names along it draw white on a dark halo (see
+    // `route_halo`).
+    route: &[RouteBand],
 ) -> Vec<PlacedLabel> {
     // Fade bookkeeping: opacity advances by real elapsed time (capped so a long pause between
     // frames doesn't teleport a fade).
@@ -674,7 +733,18 @@ pub fn draw_labels(
 
         // Fade-in: advance this label's opacity and snapshot its state so it can fade out in
         // place (as a world-anchored ghost) if it loses its spot later.
-        let text_color = symbol_layer.text_color.eval(&label.properties, zoom);
+        let on_route = match symbol_layer.placement {
+            TextPlacement::Line => route_halo(route, center_x, center_y, candidate.angle),
+            TextPlacement::Point => None,
+        };
+        let (text_color, halo_color, halo_width) = match on_route {
+            Some(halo) => (Color::WHITE, halo, ROUTE_LABEL_HALO_WIDTH),
+            None => (
+                symbol_layer.text_color.eval(&label.properties, zoom),
+                symbol_layer.halo_color,
+                symbol_layer.halo_width,
+            ),
+        };
         let (world_x, world_y) = viewport.screen_to_world(center_x, center_y);
         let identity = text_hash;
         let entry = animator
@@ -692,8 +762,8 @@ pub fn draw_labels(
                         size,
                         bold: symbol_layer.text_font_bold,
                         text_color,
-                        halo_color: symbol_layer.halo_color,
-                        halo_width: symbol_layer.halo_width,
+                        halo_color,
+                        halo_width,
                     },
                 },
             });
@@ -702,8 +772,20 @@ pub fn draw_labels(
         entry.ghost.world_x = world_x;
         entry.ghost.world_y = world_y;
         entry.ghost.angle = candidate.angle;
-        if let GhostKind::Text { size: s, .. } = &mut entry.ghost.kind {
+        // Colours too: a name the route reaches (or leaves) changes them, and its ghost must
+        // fade out as it was last drawn.
+        if let GhostKind::Text {
+            size: s,
+            text_color: ghost_text,
+            halo_color: ghost_halo,
+            halo_width: ghost_halo_width,
+            ..
+        } = &mut entry.ghost.kind
+        {
             *s = size;
+            *ghost_text = text_color;
+            *ghost_halo = halo_color;
+            *ghost_halo_width = halo_width;
         }
         let opacity = entry.opacity;
 
@@ -724,12 +806,9 @@ pub fn draw_labels(
             ((-bounds.center_x()).round(), (-bounds.center_y()).round())
         };
 
-        if symbol_layer.halo_width > 0.0 {
-            halo_paint.set_color(super::renderer::apply_opacity(
-                symbol_layer.halo_color,
-                opacity,
-            ));
-            halo_paint.set_stroke_width(symbol_layer.halo_width * 2.0);
+        if halo_width > 0.0 {
+            halo_paint.set_color(super::renderer::apply_opacity(halo_color, opacity));
+            halo_paint.set_stroke_width(halo_width * 2.0);
             canvas.draw_text_blob(&blob, origin, &halo_paint);
         }
         canvas.draw_text_blob(&blob, origin, &fill_paint);

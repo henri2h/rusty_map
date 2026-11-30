@@ -8,7 +8,10 @@ use freya::{
 };
 use skia_safe::{PaintCap, PaintJoin, PathEffect};
 
-use crate::util::viewport::{Viewport, lonlat_to_world};
+use crate::util::{
+    labels::RouteBand,
+    viewport::{Viewport, lonlat_to_world},
+};
 
 #[derive(Clone, PartialEq, Default)]
 pub struct RouteOverlay {
@@ -292,11 +295,15 @@ fn draw_arrow(
     paint.set_style(PaintStyle::Stroke);
 }
 
+/// Draws `overlay` and returns its paths as the label pass's route bands (see
+/// [`RouteBand`]), with only the segments that reach the `size` screen.
 pub(crate) fn draw_overlay(
     canvas: &freya::engine::prelude::Canvas,
     overlay: &RouteOverlay,
     viewport: &Viewport,
-) {
+    size: (f32, f32),
+) -> Vec<RouteBand> {
+    let mut bands = Vec::with_capacity(overlay.paths.len());
     let mut paint = Paint::default();
     paint.set_anti_alias(true);
     paint.set_style(PaintStyle::Stroke);
@@ -315,6 +322,29 @@ pub(crate) fn draw_overlay(
             builder.line_to(point);
         }
         let skia_path = builder.detach();
+
+        // Dotted paths have no casing (see below).
+        let half_width = if path.dashed {
+            path.width / 2.0
+        } else {
+            (path.width + 4.0) / 2.0
+        };
+        let pad = half_width + 16.0;
+        bands.push(RouteBand {
+            segments: screen
+                .windows(2)
+                .filter(|pair| {
+                    let [(x0, y0), (x1, y1)] = [pair[0], pair[1]];
+                    x0.max(x1) >= -pad
+                        && y0.max(y1) >= -pad
+                        && x0.min(x1) <= size.0 + pad
+                        && y0.min(y1) <= size.1 + pad
+                })
+                .map(|pair| [pair[0], pair[1]])
+                .collect(),
+            half_width,
+            color: SkColor::from(path.color),
+        });
 
         if path.arrow {
             draw_arrow(canvas, &skia_path, &screen, path, &mut paint);
@@ -348,6 +378,7 @@ pub(crate) fn draw_overlay(
             canvas.draw_circle(center, radius * 0.45, &fill);
         }
     }
+    bands
 }
 
 /// Host-provided point markers drawn over everything (labels included) and tappable through

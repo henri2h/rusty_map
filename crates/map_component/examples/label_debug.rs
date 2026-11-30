@@ -172,6 +172,7 @@ async fn main() {
             icons.clone(),
             sheet.as_ref(),
             &[],
+            &[],
         );
         println!(
             "frame {frame}: placed {} in {:.2} ms",
