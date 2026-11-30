@@ -30,7 +30,7 @@ use super::{
     journey::{self, Itinerary},
     trip::{self, TripDetail, journey_overlay},
     ui::{
-        ACCENT, LINK, diff_key, icon, show_on_map,
+        ACCENT, LINK, diff_key, duration_text, icon, show_on_map,
         status_line,
     },
     when::{When, WhenPicker},
@@ -39,6 +39,8 @@ use super::{
 /// Same debounce/minimum as the main search box.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(400);
 const MIN_QUERY_LEN: usize = 2;
+/// Below this straight-line distance an empty transit plan means "just walk".
+const WALKABLE_M: f64 = 1500.0;
 
 fn endpoint_key(endpoint: &Option<Endpoint>) -> Option<(String, i64, i64)> {
     endpoint.as_ref().map(|endpoint| {
@@ -964,10 +966,50 @@ impl Component for Itineraries {
                 icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
                 "Couldn't plan this journey",
             )],
-            PlanLoad::Ready(itineraries) if itineraries.is_empty() => vec![status_line(
-                icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
-                "No public transport route found",
-            )],
+            PlanLoad::Ready(itineraries) if itineraries.is_empty() => {
+                // A short trip has no public transport because walking beats it: offer the walk
+                // rather than a dead end, but leave the switch to the user's tap.
+                let straight = crate::components::navigation::geo::distance_m(
+                    (self.from.lon, self.from.lat),
+                    (self.to.lon, self.to.lat),
+                );
+                if straight < WALKABLE_M {
+                    let mut mode = transit.mode;
+                    // Straight line stretched for streets, at a 4.8 km/h pace.
+                    let seconds = (straight * 1.3 / (4.8 / 3.6)) as i64;
+                    vec![
+                        rect()
+                            .horizontal()
+                            .cross_align(Alignment::Center)
+                            .spacing(10.0)
+                            .padding((tap_padding(10.0), 12.0))
+                            .corner_radius(18.0f32)
+                            .background(theme::surface_alt())
+                            .cursor(CursorIcon::Pointer)
+                            .on_press(move |_: Event<PressEventData>| {
+                                haptic(Haptic::Toggle);
+                                mode.set(TravelMode::Walk);
+                            })
+                            .child(icon(lucide::footprints(), ACCENT, 18.0))
+                            .child(
+                                label()
+                                    .text(format!(
+                                        "No public transport needed · Walk {}",
+                                        duration_text(seconds.max(60))
+                                    ))
+                                    .font_size(text_size(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .color(theme::text_muted()),
+                            )
+                            .into_element(),
+                    ]
+                } else {
+                    vec![status_line(
+                        icon(lucide::circle_alert(), theme::text_faint(), 16.0).into_element(),
+                        "No public transport route found",
+                    )]
+                }
+            }
             PlanLoad::Ready(itineraries) => {
                 let tags = trip::tags(itineraries);
                 let note = (*unconfirmed.read()).then(|| {
