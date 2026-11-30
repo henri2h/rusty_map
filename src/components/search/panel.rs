@@ -974,6 +974,16 @@ fn results_dropdown(
             let (_, (lon, lat)) = visible_area(map);
             (lat, lon)
         });
+    // The searches sort from the middle of the map above the sheet, which is not where the
+    // user stands: sorted again from the point the distances are shown from, so the list
+    // really reads nearest first.
+    let mut results = results;
+    results.sort_by(|a, b| {
+        let distance = |result: &SearchResult| {
+            search::distance_m(origin.0, origin.1, result.lat, result.lon)
+        };
+        distance(a).total_cmp(&distance(b))
+    });
     let body = if !results.is_empty() {
         let count = results.len();
         let rows = results.into_iter().enumerate().flat_map(|(index, result)| {
