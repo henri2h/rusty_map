@@ -12,4 +12,5 @@ pub mod sheet;
 pub mod theme;
 pub mod transit;
 pub mod trips;
+pub mod vehicle;
 mod wikipedia;

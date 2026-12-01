@@ -1,4 +1,5 @@
-//! The settings page: the map's theme, trip recording and the trips recorded, about the app,
+//! The settings page: the map's theme, the vehicle (for an electric car's charge on arrival),
+//! trip recording and the trips recorded, about the app,
 //! and the credits for every data source it shows — the attribution their licences ask for, in
 //! one place, beyond the map's own corner credit.
 //! Drawn over the map inside `HomePage`, like the favorites page.
@@ -16,6 +17,7 @@ use crate::{
         theme::MapTheme,
         transit::{self, duration_text},
         trips::{ShownTrip, TripShown},
+        vehicle::{self, Engine, Vehicle},
     },
     mobile::{Haptic, TOUCH, haptic, is_back, tap_padding, text_size, use_screen},
     recording::{self, Trip},
@@ -109,6 +111,7 @@ impl Component for SettingsPage {
         // Hooks before the early return: their count must not change between renders.
         let insets = use_screen().insets;
         let theme = use_consume::<State<MapTheme>>();
+        let vehicle = vehicle::use_vehicle();
         let mut open = self.open;
         // Read from their files again as they change — only while the page is open: recording,
         // that's every point kept.
@@ -146,6 +149,8 @@ impl Component for SettingsPage {
                     .into_element(),
                 theme_picker(theme),
             ]),
+            section_title(lucide::car(), "Vehicle"),
+            card(vehicle_card(vehicle)),
             section_title(lucide::route(), "Trips"),
             card(trips_card(&trips.read(), shown, open, deleting)),
             section_title(lucide::info(), "About"),
@@ -569,5 +574,168 @@ fn theme_picker(mut theme: State<MapTheme>) -> Element {
                 )
                 .into_element()
         }))
+        .into_element()
+}
+
+/// The vehicle: fuel or electric, and for an electric car its battery, what it uses and the
+/// reserve to keep, each with − and + (the planner and guidance work out the charge on arrival
+/// from them).
+fn vehicle_card(vehicle: State<Vehicle>) -> Vec<Element> {
+    let current = *vehicle.read();
+    let mut rows = vec![
+        label()
+            .text("Engine")
+            .font_size(text_size(15.0))
+            .font_weight(FontWeight::BOLD)
+            .color(theme::text())
+            .into_element(),
+        label()
+            .text("For an electric car, trips show the battery's charge on arrival at each stop.")
+            .font_size(text_size(13.0))
+            .color(theme::text_muted())
+            .into_element(),
+        choice_row(
+            Engine::ALL.map(|engine| (engine.label(), engine == current.engine)),
+            move |index| vehicle::update(vehicle, |v| v.engine = Engine::ALL[index]),
+        ),
+    ];
+    if !current.is_electric() {
+        return rows;
+    }
+    let clamp = |value: f64, (low, high): (f64, f64)| value.clamp(low, high);
+    rows.push(stepper_row(
+        "Battery",
+        format!("{:.0} kWh", current.battery_kwh),
+        move |step| {
+            vehicle::update(vehicle, |v| {
+                v.battery_kwh = clamp(v.battery_kwh + step * vehicle::BATTERY_STEP, vehicle::BATTERY_RANGE)
+            })
+        },
+    ));
+    rows.push(stepper_row(
+        "Consumption",
+        format!("{:.1} kWh/100 km", current.consumption),
+        move |step| {
+            vehicle::update(vehicle, |v| {
+                v.consumption =
+                    clamp(v.consumption + step * vehicle::CONSUMPTION_STEP, vehicle::CONSUMPTION_RANGE)
+            })
+        },
+    ));
+    rows.push(choice_row(
+        vehicle::CONSUMPTION_PRESETS.map(|(name, value)| (name, (current.consumption - value).abs() < 0.05)),
+        move |index| vehicle::update(vehicle, |v| v.consumption = vehicle::CONSUMPTION_PRESETS[index].1),
+    ));
+    rows.push(
+        label()
+            .text(
+                "Your car's trip computer shows its own over a few weeks. Motorway speeds are \
+                 added on top here.",
+            )
+            .font_size(text_size(12.0))
+            .color(theme::text_muted())
+            .into_element(),
+    );
+    rows.push(stepper_row(
+        "Keep in reserve",
+        format!("{:.0} %", current.reserve_pct),
+        move |step| {
+            vehicle::update(vehicle, |v| v.reserve_pct = (v.reserve_pct + step * 5.0).clamp(0.0, 40.0))
+        },
+    ));
+    rows
+}
+
+/// Options side by side, the chosen one filled (as the theme's); `on_pick` gets the index.
+fn choice_row<const N: usize>(
+    options: [(&'static str, bool); N],
+    on_pick: impl Fn(usize) + Clone + 'static,
+) -> Element {
+    rect()
+        .horizontal()
+        .content(Content::flex())
+        .width(Size::fill())
+        .spacing(8.0)
+        .margin((6.0f32, 0.0f32, 0.0f32, 0.0f32))
+        .children(options.into_iter().enumerate().map(|(index, (name, selected))| {
+            let (background, foreground) = if selected {
+                (ACCENT, Color::WHITE)
+            } else {
+                (theme::surface_alt(), theme::text())
+            };
+            let on_pick = on_pick.clone();
+            rect()
+                .width(Size::flex(1.0))
+                .padding((tap_padding(6.0), 8.0))
+                .corner_radius(18.0f32)
+                .background(background)
+                .center()
+                .cursor(CursorIcon::Pointer)
+                .on_press(move |_: Event<PressEventData>| {
+                    if !selected {
+                        haptic(Haptic::Toggle);
+                        on_pick(index);
+                    }
+                })
+                .child(
+                    label()
+                        .text(name)
+                        .font_size(text_size(13.0))
+                        .font_weight(FontWeight::BOLD)
+                        .color(foreground),
+                )
+                .into_element()
+        }))
+        .into_element()
+}
+
+/// The − / + buttons' size: a thumb's width apart, as the map's round buttons.
+const STEP_BUTTON: f32 = 40.0;
+
+/// A setting's name, its value, and − / + buttons: `on_step` gets −1.0 or +1.0.
+fn stepper_row(name: &'static str, value: String, on_step: impl Fn(f64) + Clone + 'static) -> Element {
+    let button = |svg: Bytes, step: f64| {
+        let on_step = on_step.clone();
+        rect()
+            .width(Size::px(STEP_BUTTON))
+            .height(Size::px(STEP_BUTTON))
+            .corner_radius(STEP_BUTTON / 2.0)
+            .background(theme::surface_alt())
+            .center()
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_: Event<PressEventData>| {
+                haptic(Haptic::Select);
+                on_step(step);
+            })
+            .child(icon(svg, theme::text(), 18.0))
+            .into_element()
+    };
+    rect()
+        .horizontal()
+        .content(Content::flex())
+        .width(Size::fill())
+        .cross_align(Alignment::Center)
+        .spacing(8.0)
+        .margin((8.0f32, 0.0f32, 0.0f32, 0.0f32))
+        .child(
+            rect()
+                .vertical()
+                .width(Size::flex(1.0))
+                .child(
+                    label()
+                        .text(name)
+                        .font_size(text_size(14.0))
+                        .color(theme::text()),
+                )
+                .child(
+                    label()
+                        .text(value)
+                        .font_size(text_size(13.0))
+                        .font_weight(FontWeight::BOLD)
+                        .color(theme::text_muted()),
+                ),
+        )
+        .child(button(lucide::minus(), -1.0))
+        .child(button(lucide::plus(), 1.0))
         .into_element()
 }

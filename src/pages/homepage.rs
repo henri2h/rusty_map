@@ -64,6 +64,7 @@ impl Component for HomePage {
         // The saved view first: the Auto theme tells night from day where the map is.
         use_remembered_view(&controller);
         crate::components::theme::use_map_theme(&controller);
+        crate::components::vehicle::use_provide_vehicle();
         let chargers = Chargers::new();
         let chargers_on = *chargers.enabled.read();
         let fuel_stations = FuelStations::new();
