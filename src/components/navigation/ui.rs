@@ -15,8 +15,14 @@ use map_component::{IconGlyph, MapItem, MapLayer, OverlayPath, RouteOverlay};
 use torin::{content::Content, position::Position, prelude::Direction};
 
 use crate::{
-    components::transit::{
-        Endpoint, SOURCES_URL, clock_time, duration_text, show_on_map, status_line,
+    components::{
+        transit::{
+            Endpoint, SOURCES_URL, TransitController, clock_time, duration_text, show_on_map,
+            status_line,
+        },
+        poi_icon::lucide_icon,
+        search::{category_tags, stop_kinds},
+        vehicle::{self, Vehicle, use_vehicle},
     },
     location::{self, Reading},
     mobile::{Haptic, TOUCH, haptic, is_back, tap_padding, text_size, use_screen},
@@ -25,8 +31,8 @@ use crate::{
 use super::{
     NavigationController, OfferRoute, ROUTE_COLOR, route_paths, way_color,
     along::{
-        AlongKind, AlongPlace, Fuel, add_delays, add_fuel_brands, chargers_along, fuel_along,
-        parking_near, search_places,
+        AlongKind, AlongPlace, Fuel, add_delays, add_fuel_brands, category_along, chargers_along,
+        fuel_along, parking_near, search_places,
     },
     geo::point_at,
     maneuvers::{
@@ -98,6 +104,8 @@ impl Component for RoutePreview {
         let mut nav = use_consume::<NavigationController>();
         let state = use_state(|| Load::Loading);
         let mut selected = use_state(|| 0usize);
+        let vehicle = use_vehicle();
+        let transit = use_consume::<TransitController>();
 
         let (profile, options) = (self.profile, self.options);
         use_hook({
@@ -118,7 +126,9 @@ impl Component for RoutePreview {
                     match fetch_routes(profile, waypoints, options, alternatives).await
                     {
                         Ok(routes) => {
-                            show_on_map(&mut map, preview_overlay(&routes, 0));
+                            let best = quickest(&routes);
+                            selected.set(best);
+                            show_on_map(&mut map, preview_overlay(&routes, best));
                             state.set(Load::Ready(routes.clone()));
                             // A ride: then what each route rides on (shown once they're in).
                             if profile == Profile::Bike {
@@ -180,6 +190,11 @@ impl Component for RoutePreview {
                     }));
                 }
                 body.push(summary(route));
+                // Driving electric, the battery matters even without stops: where it ends up.
+                let electric = (profile == Profile::Car && vehicle.read().is_electric()).then_some(vehicle);
+                if !self.stops.is_empty() || electric.is_some() {
+                    body.push(planned_stops(route, &self.stops, &self.to, electric, &transit));
+                }
                 body.push({
                     let route = route.clone();
                     let destination = self.to.clone();
@@ -304,6 +319,258 @@ fn main_road(route: &Route) -> Option<&str> {
         .and_then(|maneuver| maneuver.street.as_deref())
 }
 
+/// A round badge: a stop's number (as on its pin), the destination's flag, a plus.
+fn round_badge(content: Element, color: Color) -> Element {
+    rect()
+        .width(Size::px(26.0))
+        .height(Size::px(26.0))
+        .corner_radius(13.0f32)
+        .background(color)
+        .center()
+        .child(content)
+        .into_element()
+}
+
+/// A stop's numbered badge.
+fn stop_badge(number: usize) -> Element {
+    round_badge(
+        label()
+            .text(number.to_string())
+            .font_size(text_size(13.0))
+            .font_weight(FontWeight::BOLD)
+            .color(Color::WHITE)
+            .into_element(),
+        super::STOP_COLOR,
+    )
+}
+
+/// The destination's flag badge.
+fn end_badge() -> Element {
+    round_badge(icon(lucide::flag(), Color::WHITE, 14.0).into_element(), super::END_COLOR)
+}
+
+/// Below the reserve: in the warning red.
+const BATTERY_LOW: Color = Color::from_rgb(211, 47, 47);
+
+/// The battery's charge on arrival, `"64 %"`, and whether it is below the reserve (`"0 %"`
+/// when it runs out before).
+fn battery_text(vehicle: &Vehicle, charge_pct: f64) -> (String, bool) {
+    (format!("{:.0} %", charge_pct.max(0.0)), vehicle.short(charge_pct))
+}
+
+/// A row's name and the line under it (when, how far, the battery), the line red when the
+/// battery would be below the reserve.
+fn stop_text(name: String, line: String, low: bool) -> Element {
+    rect()
+        .vertical()
+        .width(Size::flex(1.0))
+        .spacing(2.0)
+        .child(
+            label()
+                .text(name)
+                .font_size(text_size(15.0))
+                .font_weight(FontWeight::BOLD)
+                .color(theme::text())
+                .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis),
+        )
+        .child(
+            label()
+                .text(line)
+                .font_size(text_size(13.0))
+                .color(if low { BATTERY_LOW } else { theme::text_muted() })
+                .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis),
+        )
+        .into_element()
+}
+
+/// A touch-sized icon button, faded and inert when there's nowhere to go.
+fn small_button(svg: bytes::Bytes, color: Color, enabled: bool) -> Rect {
+    rect()
+        .padding(tap_padding(8.0))
+        .corner_radius(20.0f32)
+        .maybe(enabled, |button| button.cursor(CursorIcon::Pointer))
+        .child(icon(svg, if enabled { color } else { theme::divider() }, 20.0))
+}
+
+/// The battery's charge with − / +, `label` before it (at the start in the planner, now in
+/// the guidance): moves the charge the trip set off with, so the rest follows.
+fn battery_row(vehicle: State<Vehicle>, text: &str, charge_pct: f64) -> Element {
+    let step = |delta: f64| {
+        move |_: Event<PressEventData>| {
+            haptic(Haptic::Select);
+            vehicle::update(vehicle, |v| {
+                v.charge_pct = (v.charge_pct + delta).clamp(0.0, 100.0);
+            });
+        }
+    };
+    rect()
+        .horizontal()
+        .content(Content::flex())
+        .width(Size::fill())
+        .cross_align(Alignment::Center)
+        .spacing(10.0)
+        .padding((tap_padding(4.0), 0.0))
+        .child(round_badge(
+            icon(lucide::battery_medium(), theme::accent(), 15.0).into_element(),
+            theme::accent_tint(),
+        ))
+        .child(
+            label()
+                .width(Size::flex(1.0))
+                .text(format!("{text} {:.0} %", charge_pct.clamp(0.0, 100.0)))
+                .font_size(text_size(14.0))
+                .color(theme::text()),
+        )
+        .child(small_button(lucide::minus(), theme::text(), true).on_press(step(-vehicle::CHARGE_STEP)))
+        .child(small_button(lucide::plus(), theme::text(), true).on_press(step(vehicle::CHARGE_STEP)))
+        .into_element()
+}
+
+/// The planned trip's stops in order, then the destination: when each is reached (leaving
+/// now) and how far; a stop moves earlier or later with ▲ ▼, the trip planned again. Driving
+/// electric (`electric`), the battery at the start (to set) and on arrival at each, and below
+/// the reserve, a way to a charging stop. From `route` itself: its stops are its waypoints.
+fn planned_stops(
+    route: &Route,
+    stops: &[Endpoint],
+    destination: &Endpoint,
+    electric: Option<State<Vehicle>>,
+    transit: &TransitController,
+) -> Element {
+    let now = now_s() as i64;
+    let pace = route.pace();
+    let car = electric.map(|vehicle| *vehicle.read());
+    // When, how far and (electric) the charge on arrival, `metres` along the route.
+    let line = |metres: f64| {
+        let mut line = format!("arrive {} · {}", clock_time(now + (metres / pace) as i64), distance_text(metres));
+        let mut low = false;
+        if let Some(car) = car.as_ref() {
+            let (text, short) = battery_text(car, car.charge_after(metres, pace));
+            line.push_str(&format!(" · {text}"));
+            low = short;
+        }
+        (line, low)
+    };
+    let divider = Border::new()
+        .fill(theme::divider())
+        .width(BorderWidth { top: 1.0, right: 0.0, bottom: 0.0, left: 0.0 })
+        .alignment(BorderAlignment::Inner);
+    let mut rows: Vec<Element> = Vec::new();
+    if let (Some(vehicle), Some(car)) = (electric, car.as_ref()) {
+        rows.push(battery_row(vehicle, "Battery at the start", car.charge_pct));
+    }
+    let mut any_low = false;
+    let waypoints = route
+        .maneuvers
+        .iter()
+        .filter(|maneuver| maneuver.kind == ManeuverKind::Waypoint)
+        .map(|maneuver| route.along_at(maneuver));
+    let count = stops.len();
+    for (index, (stop, metres)) in stops.iter().zip(waypoints).enumerate() {
+        let (text, low) = line(metres);
+        any_low |= low;
+        let mut earlier = transit.clone();
+        let mut later = transit.clone();
+        let (first, last) = (index == 0, index + 1 == count);
+        rows.push(
+            rect()
+                .horizontal()
+                .content(Content::flex())
+                .width(Size::fill())
+                .cross_align(Alignment::Center)
+                .spacing(10.0)
+                .padding((tap_padding(4.0), 0.0))
+                .border(divider.clone())
+                .child(stop_badge(index + 1))
+                .child(stop_text(stop.name.clone(), text, low))
+                .child(small_button(lucide::arrow_up(), theme::text(), !first).maybe(!first, |button| {
+                    button.on_press(move |_: Event<PressEventData>| {
+                        haptic(Haptic::Select);
+                        earlier.move_stop(index, false);
+                    })
+                }))
+                .child(small_button(lucide::arrow_down(), theme::text(), !last).maybe(!last, |button| {
+                    button.on_press(move |_: Event<PressEventData>| {
+                        haptic(Haptic::Select);
+                        later.move_stop(index, true);
+                    })
+                }))
+                .into_element(),
+        );
+    }
+    let (text, low) = line(route.distance_m);
+    any_low |= low;
+    rows.push(
+        rect()
+            .horizontal()
+            .content(Content::flex())
+            .width(Size::fill())
+            .cross_align(Alignment::Center)
+            .spacing(10.0)
+            .padding((tap_padding(6.0), 0.0))
+            .border(divider.clone())
+            .child(end_badge())
+            .child(stop_text(destination.name.clone(), text, low))
+            .into_element(),
+    );
+    if let (true, Some(car)) = (any_low, car.as_ref()) {
+        let mut transit = transit.clone();
+        rows.push(
+            rect()
+                .horizontal()
+                .content(Content::flex())
+                .width(Size::fill())
+                .cross_align(Alignment::Center)
+                .spacing(10.0)
+                .padding((tap_padding(6.0), 0.0))
+                .border(divider)
+                .cursor(CursorIcon::Pointer)
+                .on_press(move |_: Event<PressEventData>| {
+                    haptic(Haptic::Press);
+                    transit.add_stop();
+                })
+                .child(round_badge(
+                    icon(lucide::plug_zap(), Color::WHITE, 14.0).into_element(),
+                    BATTERY_LOW,
+                ))
+                .child(stop_text(
+                    "Add a charging stop".to_string(),
+                    format!("Below your {:.0} % reserve on the way", car.reserve_pct),
+                    true,
+                ))
+                .into_element(),
+        );
+    }
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .margin((0.0f32, 0.0f32, 12.0f32, 0.0f32))
+        .children(rows)
+        .into_element()
+}
+
+/// Routes this close in time are as fast as each other: the times shown are whole minutes,
+/// and the router's own estimates are no finer.
+const SAME_TIME_S: f64 = 60.0;
+
+/// The route to offer first: the fastest, and of those as fast (see [`SAME_TIME_S`]) the
+/// shortest. The router's own first pick weighs other things too, and could be a longer road
+/// for the same time, beside one labelled fastest.
+fn quickest(routes: &[Route]) -> usize {
+    let fastest = routes
+        .iter()
+        .map(|route| route.duration_s)
+        .fold(f64::INFINITY, f64::min);
+    routes
+        .iter()
+        .enumerate()
+        .filter(|(_, route)| route.duration_s < fastest + SAME_TIME_S)
+        .min_by(|(_, a), (_, b)| a.distance_m.total_cmp(&b.distance_m))
+        .map_or(0, |(index, _)| index)
+}
+
 /// The routes side by side, the `chosen` one outlined: time (and how much slower than the
 /// `fastest`), length, and the road it mostly takes. `on_pick` gets the tapped one's index.
 fn alternatives_row(
@@ -320,7 +587,8 @@ fn alternatives_row(
         .margin((0.0f32, 0.0f32, 12.0f32, 0.0f32))
         .children(routes.iter().enumerate().map(|(index, route)| {
             let is_chosen = index == chosen;
-            let slower = ((route.duration_s - fastest) / 60.0).round() as i64;
+            // From the minutes shown, so "+5 min" between 41 and 46 min, whatever the seconds.
+            let slower = (route.duration_s / 60.0).round() as i64 - (fastest / 60.0).round() as i64;
             let mut on_pick = on_pick.clone();
             rect()
                 .width(Size::flex(1.0))
@@ -346,12 +614,10 @@ fn alternatives_row(
                 )
                 .child(
                     label()
-                        .text(if route.duration_s <= fastest {
+                        .text(if route.duration_s < fastest + SAME_TIME_S {
                             format!("Fastest · {}", distance_text(route.distance_m))
-                        } else if slower >= 1 {
-                            format!("+{slower} min · {}", distance_text(route.distance_m))
                         } else {
-                            format!("+<1 min · {}", distance_text(route.distance_m))
+                            format!("+{} min · {}", slower.max(1), distance_text(route.distance_m))
                         })
                         .font_size(text_size(11.0))
                         .color(theme::text_muted())
@@ -755,20 +1021,22 @@ impl Component for NavigationBanner {
             .update
             .is_some_and(|update| update.status == super::session::Status::OffRoute);
         let (subtitle, background) = if walk.rerouting {
-            (Some("Rerouting…"), banner_off)
+            (Some("Rerouting…".to_string()), banner_off)
+        } else if let Some(metres) = walk.joining_m.filter(|_| !walk.arrived) {
+            (Some(format!("Join the route {} away", distance_text(metres))), banner_color)
         } else if off_route {
-            (Some("Off route"), banner_off)
+            (Some("Off route".to_string()), banner_off)
         } else if walk.update.is_none() && !walk.arrived {
-            (Some("Waiting for your location…"), banner_color)
+            (Some("Waiting for your location…".to_string()), banner_color)
         } else if walk.gps_lost && !walk.arrived {
-            (Some("No GPS signal: estimating your position"), banner_color)
+            (Some("No GPS signal: estimating your position".to_string()), banner_color)
         } else if !walk.arrived
             && walk
                 .compass
                 .is_some_and(|accuracy| accuracy <= location::HeadingAccuracy::Low)
         {
             (
-                Some("Compass inaccurate: wave the phone in a figure 8 to calibrate it"),
+                Some("Compass inaccurate: wave the phone in a figure 8 to calibrate it".to_string()),
                 banner_color,
             )
         } else {
@@ -826,6 +1094,7 @@ impl Component for NavigationBanner {
             );
 
         let mut turn_list = nav.turn_list;
+        let mut stops_open = nav.stops_open;
         rect()
             .position(Position::new_absolute().top(0.).left(0.))
             .width(Size::window_percent(100.))
@@ -837,6 +1106,7 @@ impl Component for NavigationBanner {
             .cursor(CursorIcon::Pointer)
             .on_press(move |_: Event<PressEventData>| {
                 haptic(Haptic::Press);
+                stops_open.set(false);
                 turn_list.toggle();
             })
             .shadow((
@@ -973,6 +1243,10 @@ impl Component for TurnList {
         theme::use_theme();
         let screen = use_screen();
         let nav = use_consume::<NavigationController>();
+        // The list of stops takes this place in the page when open (the two never are at once).
+        if *nav.stops_open.read() {
+            return StopsSheet {}.into_element();
+        }
         let open = *nav.turn_list.read();
         let session = nav.session.read().clone();
         let (true, Some(trip)) = (open, session) else {
@@ -1105,6 +1379,236 @@ impl Component for TurnList {
     }
 }
 
+/// The stops still ahead and the destination, over the map above the bottom bar (a tap on the
+/// bar's time opens it; its ✕, the time again, or back closes it): each with when it's reached
+/// and how far it is; a stop can be moved earlier or later, or dropped, the trip re-routed at
+/// once; Add stop opens the stop panel. Numbered as their pins on the map.
+#[derive(PartialEq)]
+pub struct StopsSheet {}
+
+impl Component for StopsSheet {
+    fn render(&self) -> impl IntoElement {
+        theme::use_theme();
+        let screen = use_screen();
+        let nav = use_consume::<NavigationController>();
+        let vehicle = use_vehicle();
+        let session = nav.session.read().clone();
+        let Some(trip) = session.filter(|trip| !trip.arrived) else {
+            return rect().into_element();
+        };
+        let now = now_s() as i64;
+        let stops = trip.stops_ahead();
+        let count = stops.len();
+        let remaining_s = trip.update.map_or(trip.route.duration_s, |update| update.remaining_s);
+        let remaining_m = trip.update.map_or(trip.route.distance_m, |update| update.remaining_m);
+        // Driving electric: the charge now (the one set off with, less what the distance
+        // driven took) and on arrival at each, from here.
+        let pace = trip.route.pace();
+        let car = (trip.route.profile == Profile::Car && vehicle.read().is_electric())
+            .then(|| *vehicle.read());
+        let driven = trip.log.distance_m;
+        let battery = |metres: f64| {
+            car.as_ref()
+                .map(|car| battery_text(car, car.charge_after(driven + metres, pace)))
+        };
+        // When, how long and how far from here; driving electric, the charge on arrival in
+        // place of how long (the row has no room for all four beside its buttons).
+        let when = |ahead: Option<(f64, f64)>| match ahead {
+            Some((metres, seconds)) => {
+                let mut line = if car.is_some() {
+                    format!("{} · {}", clock_time(now + seconds as i64), distance_text(metres))
+                } else {
+                    format!(
+                        "{} · {} · {}",
+                        clock_time(now + seconds as i64),
+                        duration_text(seconds as i64),
+                        distance_text(metres)
+                    )
+                };
+                let low = battery(metres).is_some_and(|(text, low)| {
+                    line.push_str(&format!(" · {text}"));
+                    low
+                });
+                (line, low)
+            }
+            None => ("Re-routing…".to_string(), false),
+        };
+        let divider = Border::new()
+            .fill(theme::divider())
+            .width(BorderWidth { top: 1.0, right: 0.0, bottom: 0.0, left: 0.0 })
+            .alignment(BorderAlignment::Inner);
+        let stops_low = stops.iter().any(|(_, ahead)| when(*ahead).1);
+        let rows = stops.into_iter().enumerate().map(|(index, (stop, ahead))| {
+            let mut earlier = nav.clone();
+            let mut later = nav.clone();
+            let mut drop = nav.clone();
+            let (first, last) = (index == 0, index + 1 == count);
+            rect()
+                .horizontal()
+                .content(Content::flex())
+                .width(Size::fill())
+                .cross_align(Alignment::Center)
+                .spacing(10.0)
+                .padding((tap_padding(6.0), 0.0))
+                .border(divider.clone())
+                .child(stop_badge(index + 1))
+                .child({
+                    let (line, low) = when(ahead);
+                    stop_text(stop.name.clone(), line, low)
+                })
+                .child(small_button(lucide::arrow_up(), theme::text(), !first).maybe(!first, |button| {
+                    button.on_press(move |_: Event<PressEventData>| {
+                        haptic(Haptic::Select);
+                        earlier.move_stop(index, false);
+                    })
+                }))
+                .child(small_button(lucide::arrow_down(), theme::text(), !last).maybe(!last, |button| {
+                    button.on_press(move |_: Event<PressEventData>| {
+                        haptic(Haptic::Select);
+                        later.move_stop(index, true);
+                    })
+                }))
+                .child(small_button(lucide::trash_2(), END_RED, true).on_press(
+                    move |_: Event<PressEventData>| {
+                        haptic(Haptic::Toggle);
+                        drop.remove_stop(index);
+                    },
+                ))
+                .into_element()
+        });
+        let destination = rect()
+            .horizontal()
+            .content(Content::flex())
+            .width(Size::fill())
+            .cross_align(Alignment::Center)
+            .spacing(10.0)
+            .padding((tap_padding(8.0), 0.0))
+            .border(divider.clone())
+            .child(end_badge())
+            .child({
+                let (line, low) = when(Some((remaining_m, remaining_s)));
+                stop_text(trip.destination.name.clone(), line, low)
+            });
+        // Below the reserve somewhere ahead: straight to the chargers on the way.
+        let short = stops_low || battery(remaining_m).is_some_and(|(_, low)| low);
+        let charge = car.filter(|_| short).map(|car| {
+            let (mut open, mut panel) = (nav.stops_open, nav.panel);
+            rect()
+                .horizontal()
+                .content(Content::flex())
+                .width(Size::fill())
+                .cross_align(Alignment::Center)
+                .spacing(10.0)
+                .padding((tap_padding(8.0), 0.0))
+                .border(divider.clone())
+                .cursor(CursorIcon::Pointer)
+                .on_press(move |_: Event<PressEventData>| {
+                    haptic(Haptic::Press);
+                    open.set(false);
+                    panel.set(Some(AlongKind::Charging));
+                })
+                .child(round_badge(icon(lucide::plug_zap(), Color::WHITE, 14.0).into_element(), BATTERY_LOW))
+                .child(stop_text(
+                    "Add a charging stop".to_string(),
+                    format!("Below your {:.0} % reserve on the way", car.reserve_pct),
+                    true,
+                ))
+                .into_element()
+        });
+        let mut add_open = nav.stops_open;
+        let mut add_panel = nav.panel;
+        let add = rect()
+            .horizontal()
+            .width(Size::fill())
+            .cross_align(Alignment::Center)
+            .spacing(10.0)
+            .padding((tap_padding(8.0), 0.0))
+            .border(divider.clone())
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_: Event<PressEventData>| {
+                haptic(Haptic::Press);
+                add_open.set(false);
+                add_panel.set(Some(AlongKind::Place));
+            })
+            .child(round_badge(icon(lucide::plus(), theme::accent(), 16.0).into_element(), theme::accent_tint()))
+            .child(
+                label()
+                    .text("Add stop")
+                    .font_size(text_size(15.0))
+                    .font_weight(FontWeight::BOLD)
+                    .color(theme::accent()),
+            );
+        let mut close = nav.stops_open;
+        let title = match count {
+            0 => "No stops".to_string(),
+            1 => "1 stop".to_string(),
+            count => format!("{count} stops"),
+        };
+        rect()
+            .position(Position::new_absolute().bottom(BOTTOM_BAR_CLEARANCE + screen.insets.bottom).left(8.))
+            .width(screen.window_less(16.0))
+            .max_height(Size::window_percent(62.))
+            .layer(Layer::OverlayLevel(2))
+            .padding((12.0f32, 14.0f32, 6.0f32, 14.0f32))
+            .corner_radius(16.0f32)
+            // Scrolled rows stay inside the card, not drawn over the map.
+            .overflow(Overflow::Clip)
+            .background(theme::surface())
+            .shadow((0.0f32, 2.0f32, 12.0f32, 0.0f32, Color::from_argb(70, 0, 0, 0)))
+            .vertical()
+            // Back is the bottom bar's (see `NavigationBar`): it closes this first.
+            .child(
+                rect()
+                    .horizontal()
+                    .content(Content::flex())
+                    .width(Size::fill())
+                    .cross_align(Alignment::Center)
+                    .padding((0.0f32, 0.0f32, 6.0f32, 0.0f32))
+                    .child(
+                        label()
+                            .width(Size::flex(1.0))
+                            .text(format!(
+                                "{title} · arrive {}{}",
+                                clock_time(now + remaining_s as i64),
+                                battery(remaining_m).map(|(text, _)| format!(" · {text}")).unwrap_or_default()
+                            ))
+                            .font_size(text_size(17.0))
+                            .font_weight(FontWeight::BOLD)
+                            .color(theme::text())
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis),
+                    )
+                    .child(
+                        rect()
+                            .padding(tap_padding(6.0))
+                            .corner_radius(16.0f32)
+                            .background(theme::surface_alt())
+                            .cursor(CursorIcon::Pointer)
+                            .on_press(move |_: Event<PressEventData>| {
+                                haptic(Haptic::Press);
+                                close.set(false);
+                            })
+                            .child(icon(lucide::x(), theme::text_muted(), 18.0)),
+                    ),
+            )
+            .child(
+                ScrollView::new()
+                    .width(Size::fill())
+                    .height(Size::auto())
+                    .max_height(Size::window_percent(48.))
+                    .direction(Direction::vertical())
+                    .maybe_child(car.map(|car| {
+                        battery_row(vehicle, "Battery now", car.charge_after(driven, pace))
+                    }))
+                    .children(rows)
+                    .child(destination)
+                    .maybe_child(charge)
+                    .child(add),
+            )
+            .into_element()
+    }
+}
+
 /// The map layer pinning the stop panel's places (see `NavigationController::along_places`).
 pub const ALONG_LAYER: u64 = 0x616c_6f6e; // "alon"
 
@@ -1164,6 +1668,20 @@ impl Component for NavigationBar {
             .map_or(walk.route.duration_s, |update| update.remaining_s);
         // Big enough to read at a glance and hit without looking long: the time left large, the
         // rest under it, round buttons a thumb's width.
+        // The next stop, and when it's reached (not while a re-route is on its way: reordered,
+        // the route still goes the old way).
+        let next_stop = (!walk.arrived)
+            .then(|| walk.stops_ahead().into_iter().next())
+            .flatten()
+            .map(|(stop, ahead)| match ahead {
+                // The time first: a long name is cut short, not the time.
+                Some((_, seconds)) => format!(
+                    "Next: {} · {}",
+                    clock_time(now_s() as i64 + seconds as i64),
+                    stop.name
+                ),
+                None => format!("Next: {}", stop.name),
+            });
         let (headline, detail) = if walk.arrived {
             ("Arrived".to_string(), trip_summary(&walk.log, walk.route.profile))
         } else {
@@ -1184,6 +1702,10 @@ impl Component for NavigationBar {
         let mut end = nav.clone();
         let mut back = nav.clone();
         let mut overview = nav.clone();
+        let mut stops_open = nav.stops_open;
+        let mut turn_list = nav.turn_list;
+        let mut stops_panel = nav.panel;
+        let stops_showing = *nav.stops_open.read();
         let insets = screen.insets;
         let round = |svg: bytes::Bytes, background: Color, foreground: Color| {
             rect()
@@ -1199,7 +1721,13 @@ impl Component for NavigationBar {
             .position(Position::new_absolute().bottom(0.).left(0.))
             .width(Size::window_percent(100.))
             .layer(Layer::OverlayLevel(2))
-            .padding((14.0, 16.0, 16.0 + screen.insets.bottom, 20.0))
+            // A little less above with the next stop's line, to keep the bar about as tall.
+            .padding((
+                if next_stop.is_some() { 10.0 } else { 14.0 },
+                16.0,
+                16.0 + screen.insets.bottom,
+                20.0,
+            ))
             .corner_radius((20.0f32, 20.0f32, 0.0f32, 0.0f32))
             .background(surface)
             .shadow((
@@ -1214,10 +1742,14 @@ impl Component for NavigationBar {
             .cross_align(Alignment::Center)
             .spacing(12.0)
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
-                // Back closes the turn list when it's open (one handler, so the two can't race),
-                // else ends the trip.
+                // Back closes the turn list or the list of stops when one is open (one handler,
+                // so they can't race), else ends the trip.
                 if is_back(&e.key) && *back.turn_list.peek() {
                     back.turn_list.set(false);
+                } else if is_back(&e.key) && *back.stops_open.peek() {
+                    back.stops_open.set(false);
+                } else if is_back(&e.key) && back.panel.peek().is_some() {
+                    back.panel.set(None);
                 } else if is_back(&e.key) {
                     back.stop();
                 }
@@ -1226,13 +1758,41 @@ impl Component for NavigationBar {
                 rect()
                     .vertical()
                     .width(Size::flex(1.0))
+                    // A tap: the stops ahead and the destination, each with when it's reached.
+                    .maybe(!walk.arrived, |time| {
+                        time.cursor(CursorIcon::Pointer).on_press(move |_: Event<PressEventData>| {
+                            haptic(Haptic::Press);
+                            turn_list.set(false);
+                            stops_panel.set(None);
+                            stops_open.toggle();
+                        })
+                    })
                     .child(
-                        label()
-                            .text(headline)
-                            .font_size(text_size(22.0))
-                            .font_weight(FontWeight::BOLD)
-                            .color(if walk.arrived { text_color } else { ARRIVAL_GREEN })
-                            .max_lines(1),
+                        rect()
+                            .horizontal()
+                            .cross_align(Alignment::Center)
+                            .spacing(4.0)
+                            .child(
+                                label()
+                                    .text(headline)
+                                    .font_size(text_size(22.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .color(if walk.arrived { text_color } else { ARRIVAL_GREEN })
+                                    .max_lines(1),
+                            )
+                            // What the tap opens is there to find: a chevron, down while open.
+                            .maybe_child((!walk.arrived).then(|| {
+                                icon(
+                                    if stops_showing {
+                                        lucide::chevron_down()
+                                    } else {
+                                        lucide::chevron_up()
+                                    },
+                                    muted,
+                                    20.0,
+                                )
+                                .into_element()
+                            })),
                     )
                     .child(
                         label()
@@ -1241,7 +1801,17 @@ impl Component for NavigationBar {
                             .color(muted)
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis),
-                    ),
+                    )
+                    .maybe_child(next_stop.map(|next| {
+                        label()
+                            .text(next)
+                            .font_size(text_size(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .color(text_color)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .into_element()
+                    })),
             )
             .maybe_child((!walk.arrived).then(|| {
                 // Stops on the way (any place, fuel, chargers): lit while their panel is open.
@@ -1252,10 +1822,12 @@ impl Component for NavigationBar {
                     (false, false) => (theme::surface_alt(), theme::text()),
                 };
                 let mut panel = nav.panel;
+                let mut stops_open = nav.stops_open;
                 round(lucide::map_pin_plus(), background, foreground)
                     .on_press(move |_: Event<PressEventData>| {
                         haptic(Haptic::Toggle);
                         let next = if open { None } else { Some(AlongKind::Place) };
+                        stops_open.set(false);
                         panel.set(next);
                     })
                     .into_element()
@@ -1310,7 +1882,8 @@ impl Component for RecenterChip {
             .read()
             .as_ref()
             .is_some_and(|walk| !walk.following && !walk.arrived)
-            && nav.panel.read().is_none();
+            && nav.panel.read().is_none()
+            && !*nav.stops_open.read();
         if !show {
             return rect().into_element();
         }
@@ -1364,7 +1937,8 @@ impl Component for SpeedPanel {
         else {
             return rect().into_element();
         };
-        if nav.panel.read().is_some() {
+        // Not over the stop panel or the list of stops.
+        if nav.panel.read().is_some() || *nav.stops_open.read() {
             return rect().into_element();
         }
         let (kmh, limit, over) = trip.speed_status();
@@ -1500,7 +2074,8 @@ impl Component for RoadPill {
         let (Some(road), Some(trip)) = (road, session) else {
             return rect().into_element();
         };
-        if nav.panel.read().is_some() {
+        // Not over the stop panel or the list of stops.
+        if nav.panel.read().is_some() || *nav.stops_open.read() {
             return rect().into_element();
         }
         let (background, foreground) = if trip.night {
@@ -1581,7 +2156,8 @@ impl Component for ClimbChip {
         let Some(climb) = climb.copied() else {
             return rect().into_element();
         };
-        if nav.panel.read().is_some() {
+        // Not over the stop panel or the list of stops.
+        if nav.panel.read().is_some() || *nav.stops_open.read() {
             return rect().into_element();
         }
         let percent = format!("{:.0} %", climb.grade() * 100.0);
@@ -1682,6 +2258,7 @@ impl Component for CompassButton {
         if profile.is_none_or(|profile| profile == Profile::Walk)
             || nav.panel.read().is_some()
             || *nav.turn_list.read()
+            || *nav.stops_open.read()
         {
             return rect().into_element();
         }
@@ -1878,6 +2455,47 @@ impl Component for AlongPanel {
                         .width(Size::fill())
                         .leading(icon(lucide::search(), theme::text_faint(), 16.0)),
                 )
+                // Kinds of stop besides fuel and chargers (their own tabs): along the route.
+                .child({
+                    rect()
+                        .horizontal()
+                        .content(Content::flex())
+                        .width(Size::fill())
+                        .spacing(6.0)
+                        .children(
+                            stop_kinds()
+                                .filter(|(name, _, _)| matches!(*name, "Rest area" | "Toilets" | "Food"))
+                                .map(|(name, category, kind)| {
+                                    let mut query = query;
+                                    rect()
+                                        .width(Size::flex(1.0))
+                                        .horizontal()
+                                        .main_align(Alignment::Center)
+                                        .cross_align(Alignment::Center)
+                                        .spacing(6.0)
+                                        .padding((tap_padding(5.0), 6.0))
+                                        .corner_radius(16.0f32)
+                                        .background(theme::surface_alt())
+                                        .cursor(CursorIcon::Pointer)
+                                        .on_press(move |_: Event<PressEventData>| {
+                                            haptic(Haptic::Select);
+                                            query.set(category.to_string());
+                                        })
+                                        // The plain icon: some map sprites are dark on a
+                                        // dark chip.
+                                        .child(icon(lucide_icon(kind, None), theme::accent(), 15.0))
+                                        .child(
+                                            label()
+                                                .text(name)
+                                                .font_size(text_size(13.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .color(theme::text())
+                                                .max_lines(1),
+                                        )
+                                        .into_element()
+                                }),
+                        )
+                })
                 .child(
                     rect()
                         .horizontal()
@@ -1981,8 +2599,11 @@ impl Component for StopOfferCard {
             let mut nav = nav.clone();
             move || {
                 let offer = nav.offer.read().clone();
+                // The stops' pins renumbered with the one on offer counted in, or no longer
+                // (and over the trip through it, drawn first).
                 let Some(offer) = offer else {
                     nav.map.remove_layer(OFFER_LAYER);
+                    nav.redraw_stops();
                     return;
                 };
                 let stop = (offer.stop.lon, offer.stop.lat);
@@ -1992,16 +2613,15 @@ impl Component for StopOfferCard {
                     items.push(MapItem::polyline_lonlat(&route.points, OFFER_COLOR, 5.0, false));
                     points.extend(route.points.iter().step_by(4).copied());
                 }
-                items.push(MapItem::icon_lonlat(
-                    0,
-                    stop.0,
-                    stop.1,
-                    IconGlyph::Dot,
-                    0.0,
-                    OFFER_COLOR,
-                    26.0,
-                ));
+                // A stop carries the number it would have among the stops ahead.
+                let glyph = if offer.destination {
+                    IconGlyph::Dot
+                } else {
+                    IconGlyph::Number((offer.slot + 1).min(usize::from(u16::MAX)) as u16)
+                };
+                items.push(MapItem::icon_lonlat(0, stop.0, stop.1, glyph, 0.0, OFFER_COLOR, 30.0));
                 nav.map.set_layer(MapLayer::new(OFFER_LAYER, items));
+                nav.redraw_stops();
                 let insets = screen.insets;
                 let cover = BOTTOM_BAR_CLEARANCE + insets.bottom + OFFER_CARD_HEIGHT;
                 nav.frame_trip(insets, cover, &points, false);
@@ -2280,7 +2900,11 @@ impl Component for AlongList {
                         AlongKind::Place => {
                             map_component::util::tiles::background_delay(STOP_SEARCH_DEBOUNCE)
                                 .await;
-                            search_places(query, position.0, position.1).await
+                            // A kind of stop ("Toilets") along the route ahead; a name, nearby.
+                            match category_tags(&query) {
+                                Some(tags) => category_along(route.clone(), along, tags).await,
+                                None => search_places(query, position.0, position.1).await,
+                            }
                         }
                         AlongKind::Fuel => fuel_along(route.clone(), along, fuel).await,
                         AlongKind::Charging => chargers_along(route.clone(), along).await,
@@ -2294,17 +2918,16 @@ impl Component for AlongList {
                             return;
                         }
                     };
-                    // The list at once; brands and added times as they come.
+                    // Along the route: what each adds to the trip. Fuel: the list at once, the
+                    // brands as they come.
+                    if places.iter().any(|place| place.along_route) {
+                        add_delays(&mut places, &route, along);
+                    }
                     state.set(AlongLoad::Ready(places.clone()));
-                    if !matches!(kind, AlongKind::Fuel | AlongKind::Charging) || places.is_empty() {
-                        return;
-                    }
-                    if kind == AlongKind::Fuel {
+                    if kind == AlongKind::Fuel && !places.is_empty() {
                         add_fuel_brands(&mut places).await;
-                        state.set(AlongLoad::Ready(places.clone()));
+                        state.set(AlongLoad::Ready(places));
                     }
-                    add_delays(&mut places, route, along, position).await;
-                    state.set(AlongLoad::Ready(places));
                 });
             }
         });
@@ -2384,16 +3007,18 @@ fn along_row(place: &AlongPlace, kind: AlongKind, cheapest: f64, mut nav: Naviga
     let title = place.brand.clone().unwrap_or_else(|| place.name.clone());
     let mut facts: Vec<String> = Vec::new();
     match kind {
-        AlongKind::Parking => facts.push(format!("{} from your destination", distance_text(place.off_m))),
-        AlongKind::Place => facts.push(format!("{} away", distance_text(place.off_m))),
-        AlongKind::Fuel | AlongKind::Charging => {
+        _ if place.along_route => {
             facts.push(format!("in {}", distance_text(place.ahead_m)));
             match place.delay_s {
+                // Already one of the trip's stops (or by one): going by it costs nothing more.
+                _ if place.on_trip => facts.push("On your trip".to_string()),
                 Some(delay) if delay < 60.0 => facts.push("+<1 min".to_string()),
                 Some(delay) => facts.push(format!("+{} min", (delay / 60.0).round() as i64)),
                 None => facts.push(format!("{} off route", distance_text(place.off_m))),
             }
         }
+        AlongKind::Parking => facts.push(format!("{} from your destination", distance_text(place.off_m))),
+        _ => facts.push(format!("{} away", distance_text(place.off_m))),
     }
     if kind == AlongKind::Charging {
         facts.insert(0, place.detail.clone());
@@ -2498,7 +3123,7 @@ impl Component for ParkingChip {
                     .update
                     .is_some_and(|update| update.remaining_m <= PARKING_WITHIN_M)
         });
-        if !near || nav.panel.read().is_some() {
+        if !near || nav.panel.read().is_some() || *nav.stops_open.read() {
             return rect().into_element();
         }
         let mut panel = nav.panel;

@@ -545,6 +545,9 @@ pub enum IconGlyph {
     Boat,
     Dot,
     Arrow,
+    /// A disc carrying a number: the stops of a guided trip, numbered in the order they come,
+    /// as the trip's list of stops shows them.
+    Number(u16),
 }
 
 fn lonlat_points(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
@@ -675,6 +678,10 @@ fn glyph_path(glyph: IconGlyph, s: f32) -> freya::engine::prelude::Path {
         IconGlyph::Dot => {
             path.add_circle((0.0, 0.0), 0.3 * s, None);
         }
+        // Wider than a dot, for two digits to fit inside.
+        IconGlyph::Number(_) => {
+            path.add_circle((0.0, 0.0), 0.42 * s, None);
+        }
     }
     path.close();
     path.detach()
@@ -695,7 +702,7 @@ fn draw_icon(
     canvas.rotate(rotation_deg, None);
 
     let shape = glyph_path(glyph, s);
-    let ring = if glyph == IconGlyph::Dot {
+    let ring = if matches!(glyph, IconGlyph::Dot | IconGlyph::Number(_)) {
         0.1 * s
     } else {
         (0.07 * s).max(1.5)
@@ -721,6 +728,19 @@ fn draw_icon(
         paint.set_style(PaintStyle::Fill);
         paint.set_color(SkColor::from_argb(230, 255, 255, 255));
         canvas.draw_path(&sail, &paint);
+    }
+    if let IconGlyph::Number(number) = glyph {
+        // Upright whatever the rotation asked for: a number is read, not pointed.
+        canvas.rotate(-rotation_deg, None);
+        let text = number.to_string();
+        let size = if text.len() > 1 { 0.42 * s } else { 0.5 * s };
+        let font = label_font(size);
+        if let Some(blob) = freya::engine::prelude::TextBlob::from_str(&text, &font) {
+            let (advance, _) = font.measure_str(&text, None);
+            paint.set_style(PaintStyle::Fill);
+            paint.set_color(SkColor::WHITE);
+            canvas.draw_text_blob(&blob, (-advance / 2.0, size * 0.36), &paint);
+        }
     }
     canvas.restore();
 }

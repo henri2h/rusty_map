@@ -2,8 +2,9 @@
 //! (the government's live feed, `prix-carburants`; their brands from OpenStreetMap through
 //! Photon), EV chargers
 //! (QualiCharge, as the charger layer), and near the destination, car parks (OpenStreetMap,
-//! through Photon). Stations come with the time going by them adds to the trip (Valhalla's
-//! time matrix, see [`add_delays`]).
+//! through Photon). Stations come with the time going by them adds to the trip, estimated on
+//! the phone from how far off the route they lie (see [`add_delays`]); the offer of a stop then
+//! routes it for the exact figure.
 
 use std::rc::Rc;
 
@@ -120,6 +121,11 @@ pub struct AlongPlace {
     pub ahead_m: f64,
     /// Metres off the route (or from the destination).
     pub off_m: f64,
+    /// Already one of the trip's stops (see [`add_delays`]): going by it costs nothing more.
+    pub on_trip: bool,
+    /// Found along the route ahead (fuel, chargers, a kind of stop): listed by how far on and
+    /// what it adds, rather than by how far away.
+    pub along_route: bool,
 }
 
 /// Places further than this off the route aren't "on the way".
@@ -170,7 +176,7 @@ pub async fn fuel_along(route: Rc<Route>, along: f64, fuel: Fuel) -> Result<Vec<
     let mut circles = Vec::new();
     let mut at = along;
     while at <= end {
-        let (lon, lat) = super::geo::point_at(&route.points, &route.along, at);
+        let (lon, lat) = point_at(&route.points, &route.along, at);
         circles.push(format!(
             "within_distance(geom, geom'POINT({lon} {lat})', {FUEL_RADIUS_KM}km)"
         ));
@@ -219,6 +225,8 @@ pub async fn fuel_along(route: Rc<Route>, along: f64, fuel: Fuel) -> Result<Vec<
                 lon,
                 ahead_m: ahead - along,
                 off_m: off,
+                on_trip: false,
+                along_route: true,
             })
         })
         .collect();
@@ -252,6 +260,8 @@ pub async fn chargers_along(route: Rc<Route>, along: f64) -> Result<Vec<AlongPla
                 lon: charger.lon,
                 ahead_m: ahead - along,
                 off_m: off,
+                on_trip: false,
+                along_route: true,
             })
         })
         .collect();
@@ -283,10 +293,75 @@ pub async fn parking_near(lat: f64, lon: f64) -> Result<Vec<AlongPlace>, FetchEr
                 lon: result.lon,
                 ahead_m: 0.0,
                 off_m: off,
+                on_trip: false,
+                along_route: false,
             })
         })
         .collect();
     places.sort_by(|a, b| a.off_m.total_cmp(&b.off_m));
+    Ok(places)
+}
+
+/// Kinds of stop (rest areas, toilets, food): looked for this far ahead…
+const CATEGORY_AHEAD_M: f64 = 40_000.0;
+/// …a box per stretch this long: the place search returns a few dozen at most per query, and
+/// one box over the lot would let far places crowd out near ones.
+const CATEGORY_BOX_M: f64 = 10_000.0;
+/// Each box reaches this far either side of its stretch, degrees of latitude (≈ 1 km, as
+/// [`OFF_ROUTE_MAX_M`]).
+const CATEGORY_PAD_DEG: f64 = 0.01;
+
+/// Places of a search category (`tags`: rest areas, toilets, restaurants…) by the route ahead
+/// of `along` metres, nearest ahead first.
+pub async fn category_along(
+    route: Rc<Route>,
+    along: f64,
+    tags: &'static [&'static str],
+) -> Result<Vec<AlongPlace>, FetchError> {
+    let total = *route.along.last().unwrap_or(&0.0);
+    let end = (along + CATEGORY_AHEAD_M).min(total);
+    let mut places: Vec<AlongPlace> = Vec::new();
+    let mut from = along;
+    while from < end {
+        let to = (from + CATEGORY_BOX_M).min(end);
+        // The stretch's points, its ends included.
+        let first = route.along.partition_point(|at| *at < from);
+        let last = route.along.partition_point(|at| *at <= to);
+        let points = [point_at(&route.points, &route.along, from), point_at(&route.points, &route.along, to)]
+            .into_iter()
+            .chain(route.points[first..last].iter().copied());
+        let (west, south, east, north) = points.fold(
+            (f64::MAX, f64::MAX, f64::MIN, f64::MIN),
+            |(w, s, e, n), (lon, lat)| (w.min(lon), s.min(lat), e.max(lon), n.max(lat)),
+        );
+        let pad_lon = CATEGORY_PAD_DEG / ((south + north) / 2.0).to_radians().cos();
+        let bounds = ((west - pad_lon, south - CATEGORY_PAD_DEG), (east + pad_lon, north + CATEGORY_PAD_DEG));
+        let center = ((west + east) / 2.0, (south + north) / 2.0);
+        for result in search::search_category(tags, bounds, center).await? {
+            let Some((ahead, off)) = place_on_route(&route, (result.lon, result.lat), from, to) else {
+                continue;
+            };
+            // Boxes overlap at their ends: a place found twice is listed once.
+            if places.iter().any(|place| place.lat == result.lat && place.lon == result.lon) {
+                continue;
+            }
+            places.push(AlongPlace {
+                name: result.title().to_string(),
+                brand: None,
+                delay_s: None,
+                detail: crate::components::place::humanize(&result.category),
+                price: None,
+                lat: result.lat,
+                lon: result.lon,
+                ahead_m: ahead - along,
+                off_m: off,
+                on_trip: false,
+                along_route: true,
+            });
+        }
+        from = to;
+    }
+    places.sort_by(|a, b| a.ahead_m.total_cmp(&b.ahead_m));
     Ok(places)
 }
 
@@ -323,98 +398,73 @@ pub async fn add_fuel_brands(stations: &mut [AlongPlace]) {
     }
 }
 
-const VALHALLA_MATRIX: &str = "https://valhalla1.openstreetmap.de/sources_to_targets";
-/// The public matrix answers for up to ~70 km: stations further ahead get no delay.
-const DELAY_AHEAD_M: f64 = 65_000.0;
-/// The route is rejoined this far past the furthest station measured.
-const REJOIN_AFTER_M: f64 = 3_000.0;
+/// Roads to a place off the route wind: this much longer than the straight line, each way.
+const DETOUR_WINDING: f64 = 1.4;
+/// The pace on the roads off the route to a place, m/s (35 km/h: town streets, slip roads).
+const DETOUR_PACE: f64 = 35.0 / 3.6;
+/// Leaving the route and joining it again (slowing down, turning, waiting to pull out), s.
+const LEAVE_AND_REJOIN_S: f64 = 45.0;
+/// A motorway's limit is this or more (where the limits are known; else its "A" number).
+const MOTORWAY_KMH: u16 = 110;
+/// Off a motorway, a place this close is on a service area, its slip road the detour…
+const SERVICE_AREA_M: f64 = 250.0;
+const SERVICE_AREA_S: f64 = 60.0;
+/// …and one further off means taking an exit, town roads, and the way back on (≈ 8 min seen
+/// for a station 1 km off the A51), s.
+const MOTORWAY_EXIT_S: f64 = 360.0;
+/// A place this close to one of the trip's stops is that stop.
+const SAME_STOP_M: f64 = 150.0;
 
-/// Fills in how much longer the trip gets going by each place (within [`DELAY_AHEAD_M`]): from
-/// `position` (`(lat, lon)`) to it and on to a point of `route` past them all, against straight
-/// there along the route — two calls to Valhalla's time matrix for the lot.
-pub async fn add_delays(places: &mut [AlongPlace], route: Rc<Route>, along: f64, position: (f64, f64)) {
-    let measured: Vec<usize> = places
+/// Fills in how much longer the trip gets going by each place: there and back from the route
+/// at town pace, plus leaving and rejoining it. Worked out on the phone, so the lists come at
+/// once and offline, for any number of places; it can't know one-way streets or a
+/// motorway's next exit, which the offer's own route then shows (see
+/// `NavigationController::offer_stop`). A place that is already one of the trip's stops is
+/// marked [`AlongPlace::on_trip`] instead.
+pub fn add_delays(places: &mut [AlongPlace], route: &Route, along: f64) {
+    let stops: Vec<(f64, f64)> = route
+        .maneuvers
         .iter()
-        .enumerate()
-        .filter(|(_, place)| place.ahead_m <= DELAY_AHEAD_M)
-        .map(|(index, _)| index)
-        .take(25)
+        .filter(|maneuver| maneuver.kind == super::maneuvers::ManeuverKind::Waypoint)
+        .filter_map(|maneuver| route.points.get(maneuver.at).copied())
         .collect();
-    if measured.is_empty() {
-        return;
-    }
-    let furthest = measured
-        .iter()
-        .map(|&index| places[index].ahead_m)
-        .fold(0.0, f64::max);
-    let total = *route.along.last().unwrap_or(&0.0);
-    let rejoin_at = (along + furthest + REJOIN_AFTER_M).min(total);
-    let (rejoin_lon, rejoin_lat) = point_at(&route.points, &route.along, rejoin_at);
-    let at = |lat: f64, lon: f64| serde_json::json!({ "lat": lat, "lon": lon });
-    let stops: Vec<serde_json::Value> = measured
-        .iter()
-        .map(|&index| at(places[index].lat, places[index].lon))
-        .collect();
-    let mut targets = stops.clone();
-    targets.push(at(rejoin_lat, rejoin_lon));
-    let first = serde_json::json!({
-        "sources": [at(position.0, position.1)],
-        "targets": targets,
-        "costing": "auto",
-    });
-    let second = serde_json::json!({
-        "sources": stops,
-        "targets": [at(rejoin_lat, rejoin_lon)],
-        "costing": "auto",
-    });
-    let times = |request: serde_json::Value| async move {
-        on_background(async move {
-            let response = client()
-                .post(VALHALLA_MATRIX)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(request.to_string())
-                .send()
-                .await
-                .map_err(FetchError::Network)?;
-            if !response.status().is_success() {
-                return Err(FetchError::Http(response.status().as_u16()));
-            }
-            let text = response.text().await.map_err(FetchError::Network)?;
-            let json: serde_json::Value =
-                serde_json::from_str(&text).map_err(|_| FetchError::InvalidData)?;
-            // Row per source, in target order.
-            Ok(json["sources_to_targets"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|row| {
-                    row.as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|cell| cell["time"].as_f64())
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>())
-        })
-        .await
-    };
-    let (Ok(from_here), Ok(to_rejoin)) = (times(first).await, times(second).await) else {
-        log::info!("[along] no delays");
-        return;
-    };
-    let Some(row) = from_here.first() else {
-        return;
-    };
-    let Some(Some(direct)) = row.get(measured.len()).copied() else {
-        return;
-    };
-    for (slot, &index) in measured.iter().enumerate() {
-        let there = row.get(slot).copied().flatten();
-        let on = to_rejoin.get(slot).and_then(|row| row.first().copied()).flatten();
-        if let (Some(there), Some(on)) = (there, on) {
-            places[index].delay_s = Some((there + on - direct).max(0.0));
+    for place in places.iter_mut() {
+        if stops
+            .iter()
+            .any(|&stop| distance_m(stop, (place.lon, place.lat)) <= SAME_STOP_M)
+        {
+            place.on_trip = true;
+            place.delay_s = Some(0.0);
+            continue;
         }
+        let leave = match on_motorway(route, along + place.ahead_m) {
+            true if place.off_m <= SERVICE_AREA_M => SERVICE_AREA_S,
+            true => MOTORWAY_EXIT_S,
+            false => LEAVE_AND_REJOIN_S,
+        };
+        place.delay_s = Some(2.0 * place.off_m * DETOUR_WINDING / DETOUR_PACE + leave);
     }
+}
+
+/// Whether `route` runs on a motorway `at` metres along it: its speed limit there when known,
+/// else the road its last instruction before leads onto (French motorways are "A" and a
+/// number: A6, A51).
+fn on_motorway(route: &Route, at: f64) -> bool {
+    if let Some(limit) = route.speed_limit_at(at) {
+        return limit >= MOTORWAY_KMH;
+    }
+    route
+        .maneuvers
+        .iter()
+        .take_while(|maneuver| route.along_at(maneuver) <= at)
+        .filter(|maneuver| !maneuver.roads.is_empty())
+        .last()
+        .is_some_and(|maneuver| {
+            maneuver.roads.iter().any(|road| {
+                road.strip_prefix('A')
+                    .is_some_and(|number| number.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            })
+        })
 }
 
 /// Any place matching `query`, nearest `(lat, lon)` first.
@@ -432,6 +482,8 @@ pub async fn search_places(query: String, lat: f64, lon: f64) -> Result<Vec<Alon
             lon: result.lon,
             ahead_m: 0.0,
             off_m: distance_m((lon, lat), (result.lon, result.lat)),
+            on_trip: false,
+            along_route: false,
         })
         .collect();
     places.sort_by(|a, b| a.off_m.total_cmp(&b.off_m));

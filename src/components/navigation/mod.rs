@@ -25,7 +25,8 @@ use std::{
 
 use freya::prelude::*;
 use map_component::{
-    Insets, MapController, MapRotation, OverlayPath, RouteOverlay, UserLocation,
+    IconGlyph, Insets, MapController, MapItem, MapLayer, MapRotation, OverlayPath, RouteOverlay,
+    UserLocation,
     util::{tiles::background_delay, viewport::lonlat_to_world},
 };
 use tokio::sync::{Notify, mpsc};
@@ -187,6 +188,10 @@ pub struct Session {
     pub stops: Vec<Endpoint>,
     /// Stops on the current route already reached (its [`ManeuverKind::Waypoint`]s passed).
     pub stops_passed: usize,
+    /// Not on the route yet, on the way to where it starts (a car park, a pedestrian street the
+    /// router can't start in): metres to it. Not off the route meanwhile: a re-route would only
+    /// start there again.
+    pub joining_m: Option<f64>,
     /// The latest fix, `(lat, lon)`: where a re-route asked for by hand starts.
     pub position: Option<(f64, f64)>,
     /// No usable fix for a while (see [`OUTAGE_MAX_S`]): the position is carried on along the
@@ -221,6 +226,40 @@ impl Session {
         let over = matches!((kmh, limit), (Some(kmh), Some(limit))
             if kmh > u32::from(limit) + SPEEDING_MARGIN_KMH);
         (kmh, limit, over)
+    }
+
+    /// Where the traveller is, `(lat, lon)`: the latest fix, else (before the first one) where
+    /// the route has them — its start, until a fix comes.
+    pub fn here(&self) -> (f64, f64) {
+        self.position.unwrap_or_else(|| {
+            let along = self.update.map_or(0.0, |update| update.along_m);
+            let (lon, lat) = point_at(&self.route.points, &self.route.along, along);
+            (lat, lon)
+        })
+    }
+
+    /// The stops still ahead, in order, each with the metres and seconds from here to it along
+    /// the route. The route's stops (its [`ManeuverKind::Waypoint`]s not yet passed) are the
+    /// list's in the same order, except while a re-route is on its way: reordered, the route
+    /// still goes the old way, so the stops get no time until the new one comes.
+    pub fn stops_ahead(&self) -> Vec<(Endpoint, Option<(f64, f64)>)> {
+        let along = self.update.map_or(0.0, |update| update.along_m);
+        let next = self.update.map_or(0, |update| update.maneuver);
+        let pace = self.route.pace();
+        let mut waypoints = self
+            .route
+            .maneuvers
+            .iter()
+            .skip(next)
+            .filter(|maneuver| maneuver.kind == ManeuverKind::Waypoint)
+            .map(|maneuver| (self.route.along_at(maneuver) - along).max(0.0));
+        self.stops
+            .iter()
+            .map(|stop| {
+                let ahead = waypoints.next().filter(|_| !self.rerouting);
+                (stop.clone(), ahead.map(|metres| (metres, metres / pace)))
+            })
+            .collect()
     }
 
     /// The text the guidance notification shows for instruction `index`.
@@ -310,6 +349,8 @@ pub struct NavigationController {
     pub picking_stop: State<bool>,
     /// The list of the turns still ahead is open (a tap on the banner).
     pub turn_list: State<bool>,
+    /// The list of the stops ahead is open (a tap on the bottom bar's time).
+    pub stops_open: State<bool>,
     /// The places the stop panel lists, pinned on the map by index (see `ALONG_LAYER`).
     pub along_places: State<Rc<Vec<along::AlongPlace>>>,
     reroute: mpsc::UnboundedSender<(f64, f64)>,
@@ -342,6 +383,7 @@ impl PartialEq for NavigationController {
             && self.fuel == other.fuel
             && self.picking_stop == other.picking_stop
             && self.turn_list == other.turn_list
+            && self.stops_open == other.stops_open
             && self.along_places == other.along_places
             && Rc::ptr_eq(&self.followed_to, &other.followed_to)
             && Rc::ptr_eq(&self.reckoning, &other.reckoning)
@@ -390,6 +432,7 @@ impl NavigationController {
             fuel: use_state(along::Fuel::load),
             picking_stop: use_state(|| false),
             turn_list: use_state(|| false),
+            stops_open: use_state(|| false),
             along_places: use_state(|| Rc::new(Vec::new())),
             followed_to: use_hook(|| Rc::new(Cell::new(None))),
             reckoning,
@@ -435,7 +478,7 @@ impl NavigationController {
         location::simulate_route(route.points.clone(), simulated_speed(route.profile), true);
         keep_screen_on(true);
         haptic(Haptic::Toggle);
-        draw_remaining(&mut self.map, &route, 0.0, None);
+        draw_remaining(&mut self.map, &route, 0.0, None, None);
         // Shops and cafés are noise at the wheel.
         self.map.set_pois(route.profile == Profile::Walk);
         let route = Rc::new(route);
@@ -464,6 +507,7 @@ impl NavigationController {
             night: *self.map.night.peek(),
             notified: None,
             stops,
+            joining_m: None,
             stops_passed: 0,
             position: None,
             gps_lost: false,
@@ -473,6 +517,7 @@ impl NavigationController {
         }));
         if let Some(session) = self.session.peek().as_ref() {
             set_guidance(Some(&session.notification(0)));
+            draw_stops(&mut self.map, session, None);
         }
     }
 
@@ -490,6 +535,9 @@ impl NavigationController {
         self.offer.set(None);
         self.picking_stop.set(false);
         self.turn_list.set(false);
+        self.stops_open.set(false);
+        self.map.remove_layer(STOPS_LAYER);
+        set_layer_visible(&mut self.map, PLANNER_ENDPOINTS_LAYER, true);
         self.map.set_user_location(None);
         self.reckoning.replace(None);
         self.followed_to.set(None);
@@ -673,6 +721,9 @@ impl NavigationController {
                 .update_with_course(&walk.route, (fix.lon, fix.lat), now, course);
             walk.update = Some(update);
             walk.position = Some((fix.lat, fix.lon));
+            let start = walk.route.points.first().copied().unwrap_or((fix.lon, fix.lat));
+            let to_start = geo::distance_m((fix.lon, fix.lat), start);
+            walk.joining_m = (!walk.progress.joined() && to_start <= JOIN_MAX_M).then_some(to_start);
             walk.speed_mps = fix
                 .speed_mps
                 .map(f64::from)
@@ -691,15 +742,27 @@ impl NavigationController {
                 _ => {}
             }
             // Stops reached drop off the list re-routes go by.
-            let passed = walk.route.maneuvers[..update.maneuver.min(walk.route.maneuvers.len())]
+            let passed: Vec<usize> = walk.route.maneuvers
+                [..update.maneuver.min(walk.route.maneuvers.len())]
                 .iter()
                 .filter(|maneuver| maneuver.kind == ManeuverKind::Waypoint)
-                .count();
-            if passed > walk.stops_passed {
-                let reached = (passed - walk.stops_passed).min(walk.stops.len());
-                walk.stops.drain(..reached);
-                walk.stops_passed = passed;
+                .map(|maneuver| maneuver.at.min(walk.route.points.len() - 1))
+                .collect();
+            if passed.len() > walk.stops_passed {
+                // Each stop reached is the one nearest its waypoint, not the list's first: just
+                // reordered, with the re-route still on its way, the route goes the old order.
+                for &at in &passed[walk.stops_passed..] {
+                    let (lon, lat) = walk.route.points[at];
+                    let off = |stop: &Endpoint| geo::distance_m((lon, lat), (stop.lon, stop.lat));
+                    let nearest = (0..walk.stops.len())
+                        .min_by(|&a, &b| off(&walk.stops[a]).total_cmp(&off(&walk.stops[b])));
+                    if let Some(nearest) = nearest {
+                        walk.stops.remove(nearest);
+                    }
+                }
+                walk.stops_passed = passed.len();
                 haptic(Haptic::Toggle);
+                draw_stops(&mut self.map, walk, self.offer.peek().as_ref());
             }
             // The notification follows the instruction (a new text per instruction, not per fix).
             let shown = if walk.arrived { usize::MAX } else { update.maneuver };
@@ -746,7 +809,8 @@ impl NavigationController {
             let route = walk.route.clone();
             // On the route, carried on from here until the next fix; shown where the arrow
             // already is, eased onto the fix's track (see `Reckoning`).
-            let shown_along = if update.status == Status::OnRoute {
+            let joining = walk.joining_m.is_some();
+            let shown_along = if update.status == Status::OnRoute && !joining {
                 let speed_mps = walk
                     .speed_mps
                     .filter(|speed| *speed >= RECKON_MIN_SPEED)
@@ -770,11 +834,12 @@ impl NavigationController {
                 &route,
                 shown_along,
                 (!walk.arrived).then_some(update.maneuver),
+                joining.then_some((fix.lon, fix.lat)),
             );
 
             // Where the traveller is: on the route, the matched point, heading along it (steadier
-            // than the fix's own); off it, the fix itself.
-            let on_route = update.status != Status::OffRoute;
+            // than the fix's own); off it, or on the way to it, the fix itself.
+            let on_route = update.status != Status::OffRoute && !joining;
             let (position, heading) = if on_route {
                 (
                     point_at(&route.points, &route.along, shown_along),
@@ -845,9 +910,24 @@ impl NavigationController {
                             drive_zoom(update.speed_mps, update.to_next_m, next, held, zoom)
                         }
                     };
-                    let heading_up = route.profile != Profile::Walk && direction_up;
-                    let pivot =
-                        centre_on(&mut self.map, &self.followed_to, position, zoom, heading_up, insets);
+                    let heading_up = route.profile != Profile::Walk && direction_up && !joining;
+                    let pivot = match route.points.first().copied().filter(|_| joining) {
+                        // On the way to the route: the traveller and where it starts both in
+                        // sight, north up (the way there is no road to turn the map along).
+                        Some(start) => {
+                            self.map.set_rotation(None);
+                            self.map_heading.set(None);
+                            frame_join(&mut self.map, &self.followed_to, position, start, zoom, insets)
+                        }
+                        None => centre_on(
+                            &mut self.map,
+                            &self.followed_to,
+                            position,
+                            zoom,
+                            heading_up,
+                            insets,
+                        ),
+                    };
                     walk.pivot = Some(pivot);
                     if heading_up
                         && !sensor_turned
@@ -869,7 +949,7 @@ impl NavigationController {
                 }
             }
             let settling = walk.grace_until.is_some_and(|until| now < until);
-            update.status == Status::OffRoute && !settling
+            update.status == Status::OffRoute && !settling && !joining
         };
         if off_route {
             self.request_reroute((fix.lat, fix.lon), now);
@@ -944,7 +1024,7 @@ impl NavigationController {
                 trip.route.profile,
             )
         };
-        draw_remaining(&mut self.map, &route, along, maneuver);
+        draw_remaining(&mut self.map, &route, along, maneuver, None);
         let position = point_at(&route.points, &route.along, along);
         // The arrow keeps the bearing the fixes and sensors gave it.
         let bearing = self.map.user_location.peek().and_then(|location| location.bearing);
@@ -1036,8 +1116,6 @@ impl NavigationController {
         point_arrow(&mut self.map, eased);
     }
 
-    /// Goes by `stop` next (a fuel station, a charger picked on the way): re-routed through it at
-    /// once.
     /// Offers `stop` before adding it: the trip through it (or to it, as the new `destination`)
     /// is worked out and shown, with what it costs, for the traveller to take
     /// ([`Self::accept_offer`]) or not ([`Self::decline_offer`]). Without a position yet, or on
@@ -1050,20 +1128,26 @@ impl NavigationController {
                 .iter()
                 .map(|stop| (stop.name.clone(), (stop.lat, stop.lon)))
                 .collect();
+            let destination_at = (trip.destination.lat, trip.destination.lon);
+            let slot = cheapest_slot(from, &trip.stops, destination_at, &stop);
             let to = if destination {
                 (stop.lat, stop.lon)
             } else {
-                stops.insert(0, (stop.name.clone(), (stop.lat, stop.lon)));
-                (trip.destination.lat, trip.destination.lon)
+                stops.insert(slot, (stop.name.clone(), (stop.lat, stop.lon)));
+                destination_at
             };
-            Some(OfferRequest {
-                stop: stop.clone(),
-                waypoints: Waypoints::new(from, &stops, to),
-                profile: trip.route.profile,
-                options: trip.options,
-            })
+            Some((
+                OfferRequest {
+                    stop: stop.clone(),
+                    waypoints: Waypoints::new(from, &stops, to),
+                    profile: trip.route.profile,
+                    options: trip.options,
+                },
+                slot,
+                trip.stops.clone(),
+            ))
         });
-        let Some(request) = request else {
+        let Some((request, slot, among)) = request else {
             if destination {
                 self.set_destination(stop);
             } else {
@@ -1078,6 +1162,8 @@ impl NavigationController {
             detail,
             destination,
             picked,
+            slot,
+            among,
             route: OfferRoute::Loading,
         }));
         let _ = self.offers.send(request);
@@ -1092,7 +1178,9 @@ impl NavigationController {
         if offer.destination {
             self.set_destination(offer.stop);
         } else {
-            self.add_stop(offer.stop);
+            // Where the detour shown went by it, unless the stops changed since (one reached).
+            let same = self.session.peek().as_ref().is_some_and(|trip| trip.stops == offer.among);
+            self.insert_stop(offer.stop, same.then_some(offer.slot));
         }
     }
 
@@ -1105,19 +1193,83 @@ impl NavigationController {
         }
     }
 
+    /// Goes by `stop` on the way: re-routed through it at once. It goes where it adds least
+    /// to the trip (see [`cheapest_slot`]), not always next.
     pub fn add_stop(&mut self, stop: Endpoint) {
-        let from = {
+        self.insert_stop(stop, None);
+    }
+
+    /// [`Self::add_stop`], at `slot` in the stops ahead when it's already been worked out.
+    fn insert_stop(&mut self, stop: Endpoint, slot: Option<usize>) {
+        {
             let mut guard = self.session.write();
             let Some(trip) = guard.as_mut() else {
                 return;
             };
-            trip.stops.insert(0, stop);
-            trip.position
-        };
+            let destination = (trip.destination.lat, trip.destination.lon);
+            let slot = slot
+                .filter(|slot| *slot <= trip.stops.len())
+                .unwrap_or_else(|| cheapest_slot(trip.here(), &trip.stops, destination, &stop));
+            trip.stops.insert(slot, stop);
+        }
         self.panel.set(None);
         self.picking_stop.set(false);
-        if let Some(from) = from {
-            self.reroute_now(from);
+        self.stops_changed();
+    }
+
+    /// Moves the stop ahead at `index` one place earlier (`later` false) or later: re-routed at
+    /// once. It stays before the destination.
+    pub fn move_stop(&mut self, index: usize, later: bool) {
+        {
+            let mut guard = self.session.write();
+            let Some(trip) = guard.as_mut() else {
+                return;
+            };
+            let other = if later { index + 1 } else { index.wrapping_sub(1) };
+            if index >= trip.stops.len() || other >= trip.stops.len() {
+                return;
+            }
+            trip.stops.swap(index, other);
+        }
+        self.stops_changed();
+    }
+
+    /// Drops the stop ahead at `index`: re-routed at once, straight on to the next one (or the
+    /// destination).
+    pub fn remove_stop(&mut self, index: usize) {
+        {
+            let mut guard = self.session.write();
+            let Some(trip) = guard.as_mut() else {
+                return;
+            };
+            if index >= trip.stops.len() {
+                return;
+            }
+            trip.stops.remove(index);
+        }
+        self.stops_changed();
+    }
+
+    /// After the stops ahead changed: their pins renumbered, and a route through them from
+    /// where the traveller is. The new route only has the stops still ahead, so its passed
+    /// stops count from none again (see `reroute_task`).
+    fn stops_changed(&mut self) {
+        let from = {
+            let guard = self.session.peek();
+            let Some(trip) = guard.as_ref() else {
+                return;
+            };
+            draw_stops(&mut self.map, trip, self.offer.peek().as_ref());
+            trip.here()
+        };
+        self.reroute_now(from);
+    }
+
+    /// Draws the stop pins again, numbered with a stop on offer counted in (or not, once it's
+    /// gone): the offer's card calls it as the offer comes and goes.
+    pub fn redraw_stops(&mut self) {
+        if let Some(trip) = self.session.peek().as_ref() {
+            draw_stops(&mut self.map, trip, self.offer.peek().as_ref());
         }
     }
 
@@ -1132,6 +1284,7 @@ impl NavigationController {
             trip.notified = None;
             trip.position
         };
+        self.redraw_stops();
         self.panel.set(None);
         if let Some(from) = from {
             self.reroute_now(from);
@@ -1216,6 +1369,36 @@ fn centre_on(
     )
 }
 
+/// Frames the traveller at `position` and the route's `start` (`(lon, lat)`) together, clear of
+/// the banner and the bottom bar, no closer than `zoom`, and records it in `followed_to` (as
+/// [`centre_on`]). Returns the map's middle: the point it would turn about.
+fn frame_join(
+    map: &mut MapController,
+    followed_to: &Cell<Option<CursorPoint>>,
+    position: (f64, f64),
+    start: (f64, f64),
+    zoom: f32,
+    insets: mobile::Insets,
+) -> (f32, f32) {
+    let (a, b) = (lonlat_to_world(position.0, position.1), lonlat_to_world(start.0, start.1));
+    map.fit_world_bounds(
+        ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1))),
+        Insets {
+            top: insets.top + BANNER_HEIGHT + JOIN_MARGIN,
+            bottom: insets.bottom + BOTTOM_BAR_HEIGHT + JOIN_MARGIN,
+            left: JOIN_MARGIN,
+            right: JOIN_MARGIN,
+        },
+        zoom,
+    );
+    followed_to.set(Some(*map.center.peek()));
+    let size = map.viewport_size.peek().size;
+    (size.width / 2.0, size.height / 2.0)
+}
+
+/// Room around the traveller and the route's start while on the way to it (see [`frame_join`]).
+const JOIN_MARGIN: f32 = 48.0;
+
 /// Carries the traveller on from `along` metres on `route`, matched by a fix at `now`, at
 /// `speed_mps`, and wakes the dead reckoning task. Returns where to show them now: where the
 /// arrow already was, if it was being carried along this route and isn't too far off.
@@ -1263,6 +1446,10 @@ pub struct StopOffer {
     pub destination: bool,
     /// Picked on the map: going back picks again.
     picked: bool,
+    /// Where among the stops ahead it goes (see [`cheapest_slot`]), as the detour shown has
+    /// it, and those stops then: taken, it goes there if they're still the same.
+    pub slot: usize,
+    among: Vec<Endpoint>,
     pub route: OfferRoute,
 }
 
@@ -1308,7 +1495,16 @@ async fn reroute_task(
     mut session: State<Option<Session>>,
     mut map: MapController,
 ) {
-    while let Some(from) = requests.recv().await {
+    // A re-route to fetch again at once (see below), before the next one asked for.
+    let mut again: Option<(f64, f64)> = None;
+    loop {
+        let from = match again.take() {
+            Some(from) => from,
+            None => match requests.recv().await {
+                Some(from) => from,
+                None => break,
+            },
+        };
         let Some((destination, profile, options, stops, rental, along)) =
             session.peek().as_ref().map(|s| {
                 (
@@ -1323,6 +1519,7 @@ async fn reroute_task(
         else {
             continue;
         };
+        let asked_stops = stops.clone();
         let stops: Vec<(String, (f64, f64))> = stops
             .iter()
             .map(|stop| (stop.name.clone(), (stop.lat, stop.lon)))
@@ -1359,6 +1556,15 @@ async fn reroute_task(
         else {
             continue;
         };
+        // The stops changed while it was worked out (reordered, dropped, added, one reached):
+        // it no longer goes by them. A newer request already asked for has them; else it's
+        // fetched again, from where the traveller is now.
+        if walk.stops != asked_stops {
+            if requests.is_empty() {
+                again = Some(walk.position.unwrap_or(from));
+            }
+            continue;
+        }
         walk.rerouting = false;
         match result {
             Ok(route) => {
@@ -1369,13 +1575,14 @@ async fn reroute_task(
                 );
                 // The simulated traveller follows the new route, as a real one would.
                 location::simulate_route(route.points.clone(), simulated_speed(route.profile), false);
-                draw_remaining(&mut map, &route, 0.0, None);
+                draw_remaining(&mut map, &route, 0.0, None, None);
                 walk.route = Rc::new(route);
                 walk.progress = Progress::default();
                 walk.update = None;
                 walk.zone = None;
-                // The new route only has the stops still ahead.
+                // The new route only has the stops still ahead, in their order now.
                 walk.stops_passed = 0;
+                draw_stops(&mut map, walk, None);
             }
             Err(err) => log::warn!("[navigation] re-route failed: {err:?}"),
         }
@@ -1539,11 +1746,111 @@ async fn limits_task(
     }
 }
 
+/// Where `stop` goes among `stops` on the way from `from` to `to` (all `(lat, lon)`), by its
+/// index: in the gap it lengthens least as the crow flies (the cheapest insertion). A station
+/// just past the next stop goes after it, not before it with the trip doubling back.
+fn cheapest_slot(from: (f64, f64), stops: &[Endpoint], to: (f64, f64), stop: &Endpoint) -> usize {
+    // `geo` takes `(lon, lat)`.
+    let places: Vec<(f64, f64)> = std::iter::once((from.1, from.0))
+        .chain(stops.iter().map(|stop| (stop.lon, stop.lat)))
+        .chain(std::iter::once((to.1, to.0)))
+        .collect();
+    let new = (stop.lon, stop.lat);
+    places
+        .windows(2)
+        .map(|gap| {
+            geo::distance_m(gap[0], new) + geo::distance_m(new, gap[1])
+                - geo::distance_m(gap[0], gap[1])
+        })
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map_or(0, |(slot, _)| slot)
+}
+
+/// The layer of the guided trip's stop pins and its destination's (see [`draw_stops`]).
+pub const STOPS_LAYER: u64 = 0x7374_6f70; // "stop"
+/// The planner's own layer marking its start, stops and destination
+/// (`transit::controller::ENDPOINTS_LAYER`): hidden while guiding, as it doesn't follow the stops
+/// reordered, dropped or reached on the way — [`STOPS_LAYER`] does.
+const PLANNER_ENDPOINTS_LAYER: u64 = 0x7472_6970; // "trip"
+/// The pins' size, screen pixels.
+const STOP_PIN: f32 = 30.0;
+/// The stops' and the destination's colours, as the planner marks them
+/// (`transit::controller::STOP_COLOR`, `END_COLOR`).
+const STOP_COLOR: Color = Color::from_rgb(242, 153, 0);
+const END_COLOR: Color = Color::from_rgb(217, 48, 37);
+
+/// Shows or hides the map layer `id`, if it's there.
+fn set_layer_visible(map: &mut MapController, id: u64, visible: bool) {
+    let layer = map
+        .layers
+        .peek()
+        .iter()
+        .find(|layer| layer.id == id && layer.visible != visible)
+        .map(|layer| (**layer).clone());
+    if let Some(mut layer) = layer {
+        layer.visible = visible;
+        map.set_layer(layer);
+    }
+}
+
+/// Pins the trip's stops ahead on the map, numbered 1, 2, … in the order they come (as the list
+/// of stops has them), and its destination. With a stop on `offer`, the stops after where it
+/// would go count it in: its own pin carries its number (see `ui::StopOfferCard`).
+fn draw_stops(map: &mut MapController, trip: &Session, offer: Option<&StopOffer>) {
+    set_layer_visible(map, PLANNER_ENDPOINTS_LAYER, false);
+    let offered = offer.filter(|offer| !offer.destination).map(|offer| offer.slot);
+    let mut items: Vec<MapItem> = trip
+        .stops
+        .iter()
+        .enumerate()
+        .map(|(index, stop)| {
+            let shift = usize::from(offered.is_some_and(|slot| index >= slot));
+            let number = (index + 1 + shift).min(usize::from(u16::MAX)) as u16;
+            MapItem::icon_lonlat(
+                index as u64 + 1,
+                stop.lon,
+                stop.lat,
+                IconGlyph::Number(number),
+                0.0,
+                STOP_COLOR,
+                STOP_PIN,
+            )
+        })
+        .collect();
+    items.insert(
+        0,
+        MapItem::icon_lonlat(
+            0,
+            trip.destination.lon,
+            trip.destination.lat,
+            IconGlyph::Dot,
+            0.0,
+            END_COLOR,
+            STOP_PIN,
+        ),
+    );
+    // Removed first, so it's added last: over any layer drawn since (a detour on offer).
+    map.remove_layer(STOPS_LAYER);
+    map.set_layer(MapLayer::new(STOPS_LAYER, items));
+}
+
 /// Draws what's left of `route` from `along` metres on, and an arrow through the turn of
 /// instruction `next` (its index in the route's maneuvers) — none for setting off or arriving.
-fn draw_remaining(map: &mut MapController, route: &Route, along: f64, next: Option<usize>) {
+/// `joining` (`(lon, lat)`): the traveller on the way to the route's start, a dotted line to it,
+/// as the walks of a bike-share trip.
+fn draw_remaining(
+    map: &mut MapController,
+    route: &Route,
+    along: f64,
+    next: Option<usize>,
+    joining: Option<(f64, f64)>,
+) {
     let total = *route.along.last().unwrap_or(&0.0);
     let mut paths = route_paths(route, along, 6.0);
+    if let (Some(here), Some(&start)) = (joining, route.points.first()) {
+        paths.push(OverlayPath::from_lonlat(&[here, start], ROUTE_COLOR, 6.0, true));
+    }
     // Speed camera danger zones still ahead, over the route (never the cameras' own points).
     for zone in route.danger_zones.iter().filter(|zone| zone.end_m > along) {
         let from = zone.start_m.max(along);
@@ -1589,6 +1896,10 @@ pub struct TripLog {
     /// Time spent moving (not at lights or a café), seconds.
     pub moving_s: f64,
 }
+
+/// Further than this from the route's start before ever being on it, the traveller is off
+/// route (somewhere else altogether), not on the way to it: re-routed from where they are.
+const JOIN_MAX_M: f64 = 1_000.0;
 
 /// Fixes closer than this are the same place (the GPS wanders a few metres standing still).
 const LOG_JITTER_M: f64 = 3.0;

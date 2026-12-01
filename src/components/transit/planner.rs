@@ -3,7 +3,9 @@
 //! drawn on the map.
 
 use crate::components::theme;
-use crate::components::search::{find_places, place_row};
+use crate::components::search::{
+    find_places, find_places_along, place_row, stop_kinds, stop_place_row,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use freya::{icons::lucide, prelude::*};
@@ -13,6 +15,7 @@ use map_component::util::{tiles::background_delay, viewport::center_to_lonlat};
 
 use crate::components::{
     favorites::Favorites,
+    poi_icon::lucide_icon,
     navigation::{
         route::{BikeType, Profile, RouteOptions},
         ui::RoutePreview,
@@ -271,7 +274,7 @@ fn search_origin(transit: &TransitController) -> (f64, f64) {
     )
 }
 
-/// A stop's field, with a ✕ to drop it.
+/// A stop's field, with a ✕ to drop it (the stops list under the route moves them).
 fn stop_row(
     transit: &TransitController,
     index: usize,
@@ -285,7 +288,8 @@ fn stop_row(
         .horizontal()
         .content(Content::flex())
         .width(Size::fill())
-        .cross_align(Alignment::Center)
+        // At the top, by the field: its suggestions open under it and make the row taller.
+        .cross_align(Alignment::Start)
         .spacing(4.0)
         .child(
             rect().width(Size::flex(1.0)).child(EndpointField {
@@ -573,7 +577,9 @@ impl Component for EndpointField {
             let name = self.endpoint.as_ref().map(|e| e.name.clone());
             move || name.unwrap_or_default()
         });
-        let results = use_state::<Vec<SearchResult>>(Vec::new);
+        // Each with the metres it adds to the trip, for a stop's category search (see
+        // `find_places_along`).
+        let results = use_state::<Vec<(SearchResult, Option<f64>)>>(Vec::new);
         let task = use_state::<Option<TaskHandle>>(|| None);
         let field = self.field;
         let input_id = use_a11y();
@@ -618,12 +624,12 @@ impl Component for EndpointField {
             }
         });
 
-        let on_validate = {
+        // Looks `text` up for this field, after the typing pause (`debounce`).
+        let search = {
             let mut transit = transit.clone();
             let mut results = results;
             let mut task = task;
-            move |validator: InputValidator| {
-                let text = validator.text().clone();
+            move |text: String, debounce: bool| {
                 // Typing means searching, not picking on the map.
                 transit.stop_picking();
                 transit.active_field.set(field);
@@ -634,17 +640,40 @@ impl Component for EndpointField {
                     results.set(Vec::new());
                     return;
                 }
-                // The main search's, nearest first.
                 let origin = search_origin(&transit);
+                // A stop's kind ("Fuel") between the trip's two ends, the least out of the way
+                // first; anything else as the main search lists it, nearest first.
+                let ends = matches!(field, Field::Stop(_))
+                    .then(|| transit.from.peek().clone().zip(transit.to.peek().clone()))
+                    .flatten()
+                    .map(|(from, to)| ((from.lat, from.lon), (to.lat, to.lon)));
                 let map = transit.map.clone();
                 task.set(Some(spawn(async move {
-                    background_delay(SEARCH_DEBOUNCE).await;
-                    if let Ok(list) = find_places(text, &map, origin).await {
+                    if debounce {
+                        background_delay(SEARCH_DEBOUNCE).await;
+                    }
+                    let along = match ends {
+                        Some((from, to)) => find_places_along(&text, from, to).await,
+                        None => None,
+                    };
+                    let list: Result<Vec<(SearchResult, Option<f64>)>, _> = match along {
+                        Some(found) => found.map(|list| {
+                            list.into_iter().map(|(result, detour)| (result, Some(detour))).collect()
+                        }),
+                        None => find_places(text, &map, origin)
+                            .await
+                            .map(|list| list.into_iter().map(|result| (result, None)).collect()),
+                    };
+                    if let Ok(list) = list {
                         results.set(list.into_iter().take(6).collect());
                         map.platform.request_redraw();
                     }
                 })));
             }
+        };
+        let on_validate = {
+            let mut search = search.clone();
+            move |validator: InputValidator| search(validator.text().clone(), true)
         };
 
         // The device's position shows as such: the location control's icon, in its blue.
@@ -720,9 +749,64 @@ impl Component for EndpointField {
                 )
                 .into_element()
         });
-        let suggestions: Vec<Element> = here
+        // A stop's field before anything is typed: the kinds of stop people make on the way,
+        // instead of the device's position (a stop is somewhere else).
+        let is_stop = matches!(field, Field::Stop(_));
+        let kinds = (is_stop && focused && !has_text).then(|| {
+            let chip = |(name, category, kind): (&'static str, &'static str, &'static str)| {
+                let mut query = query;
+                let mut search = search.clone();
+                rect()
+                    .width(Size::flex(1.0))
+                    .horizontal()
+                    .main_align(Alignment::Center)
+                    .cross_align(Alignment::Center)
+                    .spacing(6.0)
+                    .padding((tap_padding(6.0), 6.0))
+                    .corner_radius(16.0f32)
+                    .background(theme::surface_alt())
+                    .cursor(CursorIcon::Pointer)
+                    .on_press(move |_: Event<PressEventData>| {
+                        haptic(Haptic::Select);
+                        query.set(category.to_string());
+                        search(category.to_string(), false);
+                    })
+                    // The plain icon in the accent colour: the map's sprites are drawn for the
+                    // map, and some are dark on a dark chip.
+                    .child(icon(lucide_icon(kind, None), ACCENT, 15.0))
+                    .child(
+                        label()
+                            .text(name)
+                            .font_size(text_size(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .color(theme::text())
+                            .max_lines(1),
+                    )
+                    .into_element()
+            };
+            // Two columns: all in sight at once, no row to scroll sideways.
+            let kinds: Vec<_> = stop_kinds().collect();
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(6.0)
+                .padding(4.0f32)
+                .children(kinds.chunks(2).map(|row| {
+                    rect()
+                        .horizontal()
+                        .content(Content::flex())
+                        .width(Size::fill())
+                        .spacing(6.0)
+                        .children(row.iter().copied().map(chip))
+                        .into_element()
+                }))
+                .into_element()
+        });
+        let here = here.filter(|_| !is_stop);
+        let suggestions: Vec<Element> = kinds
             .into_iter()
-            .chain(results.read().iter().map(|result| {
+            .chain(here)
+            .chain(results.read().iter().map(|(result, detour)| {
                 let mut transit = transit.clone();
                 let mut results = results;
                 let endpoint = Endpoint {
@@ -730,13 +814,17 @@ impl Component for EndpointField {
                     lat: result.lat,
                     lon: result.lon,
                 };
-                place_row(result, origin, sprites.as_deref(), move || {
+                let pick = move || {
                     haptic(Haptic::Select);
                     transit.stop_picking();
                     transit.active_field.set(field);
                     transit.set_endpoint(endpoint.clone());
                     results.set(Vec::new());
-                })
+                };
+                match detour {
+                    Some(detour) => stop_place_row(result, *detour, sprites.as_deref(), pick),
+                    None => place_row(result, origin, sprites.as_deref(), pick),
+                }
             }))
             .collect();
 

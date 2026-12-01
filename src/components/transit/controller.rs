@@ -347,7 +347,9 @@ impl TransitController {
         let index = self.stops.peek().len();
         self.stops.write().push(None);
         self.active_field.set(Field::Stop(index));
-        self.start_picking(Field::Stop(index));
+        // Typing in it, rather than picking on the map: its kinds of stop (fuel, chargers…)
+        // show at once; the field's crosshair still picks on the map.
+        self.focus_request.set(Some(Field::Stop(index)));
     }
 
     /// Drops the stop at `index`.
@@ -363,6 +365,27 @@ impl TransitController {
                 self.active_field.set(Field::To);
             } else if active > index {
                 self.active_field.set(Field::Stop(active - 1));
+            }
+        }
+        self.endpoints_changed();
+    }
+
+    /// Moves the stop at `index` one place towards the start (`later` false) or towards the
+    /// destination (`later` true); the first and last stop stay between the two ends.
+    pub fn move_stop(&mut self, index: usize, later: bool) {
+        let len = self.stops.peek().len();
+        let other = if later { index + 1 } else { index.wrapping_sub(1) };
+        if index >= len || other >= len {
+            return;
+        }
+        self.stops.write().swap(index, other);
+        // The field being typed in or picked for goes with its stop.
+        let current = *self.active_field.peek();
+        if let Field::Stop(active) = current {
+            if active == index {
+                self.active_field.set(Field::Stop(other));
+            } else if active == other {
+                self.active_field.set(Field::Stop(index));
             }
         }
         self.endpoints_changed();

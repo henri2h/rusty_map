@@ -148,6 +148,11 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// A fix has matched the route since it began: the traveller has been on it.
+    pub fn joined(&self) -> bool {
+        self.segment.is_some()
+    }
+
     /// Takes the fix at `position` (`(lon, lat)`), seen at `now` seconds.
     pub fn update(&mut self, route: &Route, position: (f64, f64), now: f64) -> Update {
         self.update_with_course(route, position, now, None)
