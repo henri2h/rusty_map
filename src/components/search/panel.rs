@@ -195,6 +195,27 @@ const CATEGORIES: &[Category] = &[
         words: &["parking", "parkings"],
     },
     Category {
+        label: "Rest areas",
+        kind: "rest_area",
+        tags: &["highway.rest_area", "highway.services"],
+        words: &[
+            "aire",
+            "aires",
+            "aire de repos",
+            "aire de service",
+            "aire d'autoroute",
+            "rest area",
+            "rest areas",
+            "services",
+        ],
+    },
+    Category {
+        label: "Toilets",
+        kind: "toilets",
+        tags: &["amenity.toilets"],
+        words: &["toilettes", "wc", "toilet", "toilets"],
+    },
+    Category {
         label: "Hotels",
         kind: "hotel",
         tags: &["tourism.hotel", "tourism.hostel", "tourism.guest_house"],
@@ -1216,6 +1237,77 @@ fn address_of(result: &SearchResult) -> String {
         .to_string()
 }
 
+/// The kinds of stop the planner's Stop field offers before anything is typed: a short name
+/// for the chip, the category searched (see [`CATEGORIES`]), and its icon's POI kind.
+pub(crate) fn stop_kinds() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    [
+        ("Fuel", "Fuel"),
+        ("Charging", "Charging"),
+        ("Rest area", "Rest areas"),
+        ("Toilets", "Toilets"),
+        ("Food", "Restaurants"),
+        ("Parking", "Parking"),
+    ]
+    .into_iter()
+    .filter_map(|(name, wanted)| {
+        let category = CATEGORIES.iter().find(|category| category.label == wanted)?;
+        Some((name, category.label, category.kind))
+    })
+}
+
+/// The place search tags of the category `text` names ("Toilets", "wc"), if it names one: for
+/// the guidance's stop search, which looks for them along the route.
+pub(crate) fn category_tags(text: &str) -> Option<&'static [&'static str]> {
+    category_for(text).map(|category| category.tags)
+}
+
+/// Roads wind: the straight-line detour to a stop, this much longer on the road.
+const ROAD_WINDING: f64 = 1.3;
+/// Stops further off the trip than this are not on the way: the larger of a fixed few
+/// kilometres and a share of the trip.
+const ALONG_MAX_DETOUR_M: f64 = 6_000.0;
+const ALONG_MAX_DETOUR_SHARE: f64 = 0.25;
+/// The corridor searched around the straight line between the two ends, degrees of latitude
+/// (≈ 4 km).
+const ALONG_PAD_DEG: f64 = 0.035;
+
+/// For a Stop field: when `text` names a category, its places between `from` and `to`
+/// (`(lat, lon)`), the least out of the way first, each with the metres it adds to the trip
+/// (there and on, against straight on, on the road). `None` when `text` is not a category:
+/// the plain search fits then. Worked out from straight lines, before the route is known; the
+/// trip's own route shows the exact cost once the stop is set.
+pub(crate) async fn find_places_along(
+    text: &str,
+    from: (f64, f64),
+    to: (f64, f64),
+) -> Option<Result<Vec<(SearchResult, f64)>, map_component::util::tiles::FetchError>> {
+    let category = category_for(text)?;
+    let pad_lon = ALONG_PAD_DEG / ((from.0 + to.0) / 2.0).to_radians().cos();
+    let bounds = (
+        (from.1.min(to.1) - pad_lon, from.0.min(to.0) - ALONG_PAD_DEG),
+        (from.1.max(to.1) + pad_lon, from.0.max(to.0) + ALONG_PAD_DEG),
+    );
+    let middle = ((from.1 + to.1) / 2.0, (from.0 + to.0) / 2.0);
+    let found = match search::search_category(category.tags, bounds, middle).await {
+        Ok(found) => found,
+        Err(err) => return Some(Err(err)),
+    };
+    let direct = search::distance_m(from.0, from.1, to.0, to.1);
+    let max_detour = ALONG_MAX_DETOUR_M.max(direct * ALONG_MAX_DETOUR_SHARE);
+    let mut along: Vec<(SearchResult, f64)> = found
+        .into_iter()
+        .map(|result| {
+            let via = search::distance_m(from.0, from.1, result.lat, result.lon)
+                + search::distance_m(result.lat, result.lon, to.0, to.1);
+            let detour = (via - direct).max(0.0) * ROAD_WINDING;
+            (result, detour)
+        })
+        .filter(|(_, detour)| *detour <= max_detour)
+        .collect();
+    along.sort_by(|a, b| a.1.total_cmp(&b.1));
+    Some(Ok(along))
+}
+
 /// The main search box's search, for other boxes (the planner's): a category's name
 /// ("boulangerie") lists that kind of place in view; else addresses and places by name (Photon,
 /// IGN's geocoder when Photon fails or finds nothing) — all nearest to `origin` (`(lat, lon)`)
@@ -1259,14 +1351,39 @@ pub(crate) fn place_row(
     result: &SearchResult,
     (origin_lat, origin_lon): (f64, f64),
     sprites: Option<&SpriteSheet>,
+    on_press: impl FnMut() + 'static,
+) -> Element {
+    let distance =
+        search::format_distance(search::distance_m(origin_lat, origin_lon, result.lat, result.lon));
+    place_row_with(result, distance, sprites, on_press)
+}
+
+/// [`place_row`] for a stop on the way: how much longer the trip gets (see
+/// [`find_places_along`]) in place of how far it is.
+pub(crate) fn stop_place_row(
+    result: &SearchResult,
+    detour_m: f64,
+    sprites: Option<&SpriteSheet>,
+    on_press: impl FnMut() + 'static,
+) -> Element {
+    let detour = if detour_m < 100.0 {
+        "on the way".to_string()
+    } else {
+        format!("+{} detour", search::format_distance(detour_m))
+    };
+    place_row_with(result, detour, sprites, on_press)
+}
+
+/// A place row whose kind is followed by `fact` (a distance, a detour).
+fn place_row_with(
+    result: &SearchResult,
+    fact: String,
+    sprites: Option<&SpriteSheet>,
     mut on_press: impl FnMut() + 'static,
 ) -> Element {
     let title = result.title().to_string();
     let address = address_of(result);
-    let facts = [
-        humanize(&result.category),
-        search::format_distance(search::distance_m(origin_lat, origin_lon, result.lat, result.lon)),
-    ]
+    let facts = [humanize(&result.category), fact]
     .into_iter()
     .filter(|part| !part.is_empty())
     .collect::<Vec<_>>()
