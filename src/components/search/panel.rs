@@ -660,7 +660,7 @@ impl Component for SearchPanel {
                 if searching {
                     search.reset(String::new());
                     input_id.request_unfocus();
-                } else if !transit.back() {
+                } else if !transit.back_parking() {
                     search.reset(String::new());
                     places.clear();
                 }

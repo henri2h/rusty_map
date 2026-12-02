@@ -12,7 +12,7 @@ use crate::{
     components::{
         navigation::{NavigationController, maneuvers::distance_text},
         theme,
-        transit::{duration_text, when::now_unix},
+        transit::{TransitController, duration_text, when::now_unix},
     },
     mobile::{Haptic, haptic, tap_padding, text_size, use_screen},
     recording,
@@ -101,6 +101,88 @@ impl Component for RecordingChip {
 }
 
 const STOP_RED: Color = Color::from_rgb(217, 48, 37);
+
+/// While a trip is parked (the planner pulled down, see `TransitController::park_planner`): a
+/// chip naming its destination that reopens the planner; its ✕ forgets the trip.
+#[derive(PartialEq)]
+pub struct ParkedTripChip {
+    pub transit: TransitController,
+}
+
+impl Component for ParkedTripChip {
+    fn render(&self) -> impl IntoElement {
+        theme::use_theme();
+        let screen = use_screen();
+        let ShownTrip(shown) = use_consume::<ShownTrip>();
+        recording::use_changes().read();
+        let nav = use_consume::<NavigationController>();
+        let Some(trip) = self.transit.parked.read().clone() else {
+            return rect().into_element();
+        };
+        if nav.is_active() {
+            return rect().into_element();
+        }
+        // Under the recording chip and the shown trip's, one row each.
+        let rows = usize::from(recording::recording()) + usize::from(shown.read().is_some());
+        let mut open = self.transit.clone();
+        let mut forget = self.transit.clone();
+        rect()
+            .position(
+                Position::new_absolute()
+                    .top(chip_top(screen.controls_top(), false) + 48.0 * rows as f32)
+                    .left(12.),
+            )
+            .layer(Layer::OverlayLevel(2))
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(8.0)
+            .padding((tap_padding(6.0), 8.0, tap_padding(6.0), 12.0))
+            .corner_radius(18.0f32)
+            .background(theme::chip())
+            .shadow((0.0f32, 1.0f32, 4.0f32, 0.0f32, Color::from_argb(60, 0, 0, 0)))
+            // Keeps a long name on one line, clear of the buttons on the right.
+            .max_width(Size::px(260.0))
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_: Event<PressEventData>| {
+                haptic(Haptic::Press);
+                open.unpark_planner();
+            })
+            .child(
+                SvgViewer::new(lucide::route())
+                    .width(Size::px(16.0))
+                    .height(Size::px(16.0))
+                    .color(TRIP_COLOR),
+            )
+            .child(
+                label()
+                    .text(format!("Trip to {}", trip.to.name))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .font_size(text_size(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .color(theme::text()),
+            )
+            .child(
+                rect()
+                    .padding(4.0f32)
+                    .cursor(CursorIcon::Pointer)
+                    .a11y_alt("Forget the trip")
+                    .on_press(move |e: Event<PressEventData>| {
+                        // Not also a tap on the chip, which would reopen the trip.
+                        e.stop_propagation();
+                        haptic(Haptic::Press);
+                        forget.parked.set(None);
+                    })
+                    .child(
+                        SvgViewer::new(lucide::x())
+                            .width(Size::px(16.0))
+                            .height(Size::px(16.0))
+                            .color(theme::text_muted()),
+                    ),
+            )
+            .into_element()
+    }
+}
 
 /// The layer a shown trip is drawn in.
 const TRIP_LAYER: u64 = 0x7472_6970; // "trip"

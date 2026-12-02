@@ -119,6 +119,17 @@ pub enum TravelMode {
     Car,
 }
 
+/// A trip set aside when its planner sheet was pulled down (see
+/// [`TransitController::park_planner`]): all the planner needs to come back as it was.
+#[derive(Clone, PartialEq)]
+pub struct ParkedTrip {
+    pub from: Option<Endpoint>,
+    pub to: Endpoint,
+    pub stops: Vec<Option<Endpoint>>,
+    pub mode: TravelMode,
+    pub when: When,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct TransitController {
     pub view: State<Option<TransitView>>,
@@ -151,6 +162,9 @@ pub struct TransitController {
     /// What driving routes keep off (tolls, motorways, ferries) and what rides are planned for
     /// (bike, e-bike, hills, busy roads): remembered between trips.
     pub route_options: State<crate::components::navigation::route::RouteOptions>,
+    /// The trip kept while the planner is closed by pulling its sheet down; a chip on the map
+    /// reopens it.
+    pub parked: State<Option<ParkedTrip>>,
     /// The map, to draw and frame trips/journeys on it.
     pub map: MapController,
 }
@@ -173,6 +187,7 @@ impl TransitController {
             when: use_state(When::default),
             trip_open: use_state(|| false),
             mode: use_state(TravelMode::default),
+            parked: use_state(|| None),
             map,
         }
     }
@@ -243,6 +258,8 @@ impl TransitController {
     /// comes (location is turned on for it).
     pub fn open_planner(&mut self, to: Option<Endpoint>) {
         self.close_view();
+        // Another trip replaces the parked one.
+        self.parked.set(None);
         let heading_somewhere = to.is_some();
         self.to.set(to);
         self.stops.set(Vec::new());
@@ -313,6 +330,7 @@ impl TransitController {
     }
 
     pub fn close_planner(&mut self) {
+        self.parked.set(None);
         self.stop_picking();
         self.planner_open.set(false);
         self.from.set(None);
@@ -320,6 +338,42 @@ impl TransitController {
         self.stops.set(Vec::new());
         self.endpoints_changed();
         self.map.set_route_overlay(None);
+    }
+
+    /// Closes the planner but keeps its trip for [`Self::unpark_planner`]. Without a destination
+    /// there's nothing worth keeping, so it closes for good.
+    pub fn park_planner(&mut self) {
+        let trip = self.to.peek().clone().map(|to| ParkedTrip {
+            from: self.from.peek().clone(),
+            to,
+            stops: self.stops.peek().clone(),
+            mode: *self.mode.peek(),
+            when: *self.when.peek(),
+        });
+        self.close_planner();
+        self.parked.set(trip);
+    }
+
+    /// Reopens the planner with the parked trip (its route is computed anew).
+    pub fn unpark_planner(&mut self) {
+        let Some(trip) = self.parked.peek().clone() else {
+            return;
+        };
+        self.close_view();
+        self.parked.set(None);
+        // "Your location" is where the user is now, not where they were when it was parked.
+        let from = match trip.from {
+            Some(from) if from.is_here() => crate::location::current_fix().map(Endpoint::here),
+            from => from,
+        };
+        self.from.set(from);
+        self.to.set(Some(trip.to));
+        self.stops.set(trip.stops);
+        self.mode.set(trip.mode);
+        self.when.set(trip.when);
+        self.start_awaits_location.set(false);
+        self.planner_open.set(true);
+        self.endpoints_changed();
     }
 
     /// Empties `field` (the ✕ in it), making it the one typed into or picked for next.
@@ -458,6 +512,16 @@ impl TransitController {
             return false;
         }
         true
+    }
+
+    /// As [`Self::back`], except that the planner itself is parked with its trip rather than
+    /// closed (pulling its sheet down).
+    pub fn back_parking(&mut self) -> bool {
+        if self.view.peek().is_none() && !*self.trip_open.peek() && *self.planner_open.peek() {
+            self.park_planner();
+            return true;
+        }
+        self.back()
     }
 
     /// Back from the selected itinerary's steps to the planner and its list.

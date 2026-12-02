@@ -35,7 +35,7 @@ use crate::components::{
     place::PlaceController,
     search::{SearchController, SearchPanel, pick_result},
     transit::{Endpoint, Field, TransitController},
-    trips::{RecordingChip, ShownTrip, TripOnMap, TripShown},
+    trips::{ParkedTripChip, RecordingChip, ShownTrip, TripOnMap, TripShown},
 };
 
 #[derive(PartialEq)]
@@ -384,7 +384,7 @@ impl Component for HomePage {
             })
             // Hidden while guiding: the banner and bottom bar take its place.
             .maybe_child((!navigating).then(|| {
-                SearchPanel::new(controller.clone(), places.clone(), search.clone(), transit)
+                SearchPanel::new(controller.clone(), places.clone(), search.clone(), transit.clone())
                     .into_element()
             }))
             .child(NavigationBanner {})
@@ -401,6 +401,9 @@ impl Component for HomePage {
                 map: controller.clone(),
             })
             .child(RecordingChip {})
+            .child(ParkedTripChip {
+                transit: transit.clone(),
+            })
             .child(TurnList {})
             .child(FavoritesPage {
                 map: controller,
