@@ -151,6 +151,7 @@ impl Component for MapComponent {
         let zoom = self.controller.zoom;
         let rotation = self.controller.rotation;
         let pois = self.controller.pois;
+        let poi_group = self.controller.poi_group;
         let mut viewport_size = self.controller.viewport_size;
         let marker_world_state = self.controller.marker_world;
         let route_overlay_state = self.controller.route_overlay;
@@ -448,6 +449,7 @@ impl Component for MapComponent {
                             *zoom.peek(),
                             turn,
                             *pois.peek(),
+                            *poi_group.peek(),
                             &placed_labels,
                             &label_animator,
                             sprite_sheet.borrow().clone(),

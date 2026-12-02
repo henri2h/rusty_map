@@ -8,6 +8,8 @@ use bytes::Bytes;
 use freya::{icons::lucide, prelude::*};
 use torin::{content::Content, position::Position};
 
+use map_component::{MapController, util::sprites::PoiGroup};
+
 use crate::mobile::{Haptic, Screen, haptic, is_back, use_screen};
 
 const ACCENT: Color = Color::from_rgb(26, 115, 232);
@@ -39,6 +41,8 @@ pub struct LayersModal {
     pub open: State<bool>,
     /// Same as [`LayersButton::top`], to place the card under it.
     pub top: f32,
+    /// The map whose places the "Places" chips filter.
+    pub map: MapController,
 }
 
 impl Component for LayersModal {
@@ -58,6 +62,7 @@ impl Component for LayersModal {
             screen,
             self.top + screen.controls_top(),
             pull,
+            self.map.clone(),
         )
     }
 }
@@ -114,6 +119,7 @@ fn layers_modal(
     screen: Screen,
     top: f32,
     pull: SheetPull,
+    map: MapController,
 ) -> Element {
     // Picking one tile switches every layer to match: on for its own, off for the rest.
     let show_only = |shown: Option<usize>| {
@@ -160,6 +166,8 @@ fn layers_modal(
         .color(theme::text())
         .margin((0.0f32, 0.0f32, 12.0f32, 0.0f32));
 
+    let places = places_chips(map);
+
     // Compact: a bottom sheet, pulled down anywhere to close (so do its grab bar, a press
     // outside and back).
     if screen.compact {
@@ -178,7 +186,7 @@ fn layers_modal(
             .handle_color(theme::divider())
             .backdrop(Color::from_argb(70, 0, 0, 0))
             .shadow(Color::from_argb(70, 0, 0, 0))
-            .maybe(shown, |sheet| sheet.child(header).child(tiles))
+            .maybe(shown, |sheet| sheet.child(header).child(tiles).child(places))
             .into_element();
     }
 
@@ -212,7 +220,113 @@ fn layers_modal(
                 // A press inside the card must not reach the scrim, which closes the modal.
                 .on_press(|e: Event<PressEventData>| e.stop_propagation())
                 .child(header)
-                .child(tiles),
+                .child(tiles)
+                .child(places),
+        )
+        .into_element()
+}
+
+/// Where the chosen kind of place is remembered between launches.
+fn poi_group_path() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|dir| dir.join("rusty_map").join("map_poi_group.json"))
+}
+
+/// The kind of place last chosen in the layers sheet; `None` (all of them) when never saved.
+/// Stored by its name, so reordering [`PoiGroup`] never changes what a saved choice means.
+pub fn load_poi_group() -> Option<PoiGroup> {
+    let text = std::fs::read_to_string(poi_group_path()?).ok()?;
+    let name: String = serde_json::from_str(&text).ok()?;
+    PoiGroup::ALL.into_iter().find(|group| group.label() == name)
+}
+
+fn save_poi_group(group: Option<PoiGroup>) {
+    let Some(path) = poi_group_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let name = group.map_or("All", PoiGroup::label);
+    if let Ok(text) = serde_json::to_string(name)
+        && let Err(err) = std::fs::write(&path, text)
+    {
+        log::warn!("[layers] couldn't save the places choice: {err}");
+    }
+}
+
+/// The "Places" row: chips picking which kind of place's icons the map shows (see
+/// `MapController::poi_group`), each with its pin colour as a dot.
+fn places_chips(map: MapController) -> Element {
+    let dark = *map.night.read();
+    let chosen = *map.poi_group.read();
+    let chip = |name: &'static str, dot: Option<Color>, group: Option<PoiGroup>| {
+        let selected = chosen == group;
+        let mut map = map.clone();
+        rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(6.0)
+            .padding((6.0f32, 12.0f32))
+            .corner_radius(16.0f32)
+            .background(if selected {
+                theme::accent_tint()
+            } else {
+                theme::surface_alt()
+            })
+            .border(
+                Border::new()
+                    .fill(if selected { ACCENT } else { theme::divider() })
+                    .width(1.5)
+                    .alignment(BorderAlignment::Inner),
+            )
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |e: Event<PressEventData>| {
+                e.stop_propagation();
+                haptic(Haptic::Toggle);
+                map.set_poi_group(group);
+                save_poi_group(group);
+            })
+            .maybe_child(dot.map(|color| {
+                rect()
+                    .width(Size::px(10.))
+                    .height(Size::px(10.))
+                    .corner_radius(5.0f32)
+                    .background(color)
+            }))
+            .child(
+                label()
+                    .text(name)
+                    .font_size(13.0)
+                    .color(if selected { theme::text() } else { theme::text_muted() }),
+            )
+    };
+    let dot = |group: PoiGroup| {
+        let color = group.color(dark);
+        Color::from_rgb(color.r(), color.g(), color.b())
+    };
+    rect()
+        .vertical()
+        .spacing(8.0)
+        .margin((16.0f32, 0.0f32, 0.0f32, 0.0f32))
+        .child(
+            label()
+                .text("Places")
+                .font_size(14.0)
+                .font_weight(FontWeight::BOLD)
+                .color(theme::text()),
+        )
+        .child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .content(Content::wrap_spacing(8.0))
+                .spacing(8.0)
+                .child(chip("All", None, None))
+                .children(
+                    PoiGroup::ALL
+                        .into_iter()
+                        .map(|group| chip(group.label(), Some(dot(group)), Some(group))),
+                ),
         )
         .into_element()
 }

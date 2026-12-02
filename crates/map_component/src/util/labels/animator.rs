@@ -56,6 +56,8 @@ pub(super) enum GhostKind {
     },
     Icon {
         sprite: String,
+        /// Its pin's colour group.
+        group: super::PoiGroup,
     },
 }
 

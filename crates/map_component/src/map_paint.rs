@@ -15,7 +15,7 @@ use super::util::{
     },
     labels::{self, IconCandidate, LabelAnimator, PlacedLabel},
     renderer::CompiledTile,
-    sprites::SpriteSheet,
+    sprites::{PoiGroup, SpriteSheet},
     tiles::TileKey,
     viewport::{MapRotation, Viewport},
 };
@@ -48,6 +48,8 @@ pub fn paint_map(
     rotation: Option<MapRotation>,
     // Points-of-interest icons drawn, see `MapController::pois`.
     show_pois: bool,
+    // Only this kind of place's icons drawn, see `MapController::poi_group`.
+    poi_group: Option<PoiGroup>,
     placed_labels: &RefCell<Vec<PlacedLabel>>,
     label_animator: &RefCell<LabelAnimator>,
     sprite_sheet: Option<Rc<SpriteSheet>>,
@@ -402,6 +404,7 @@ pub fn paint_map(
         &mut animator,
         &viewport,
         icon_candidates,
+        poi_group,
         sprite_sheet.as_deref(),
         &user_location
             .map(|((world_x, world_y), half)| {

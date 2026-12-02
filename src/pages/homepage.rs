@@ -63,6 +63,11 @@ impl Component for HomePage {
         use_provide_context(move || favorites);
         // The saved view first: the Auto theme tells night from day where the map is.
         use_remembered_view(&controller);
+        // The kind of place the map was last limited to (see the layers sheet).
+        use_hook({
+            let mut map = controller.clone();
+            move || map.set_poi_group(crate::components::layers::load_poi_group())
+        });
         crate::components::theme::use_map_theme(&controller);
         crate::components::vehicle::use_provide_vehicle();
         let chargers = Chargers::new();
@@ -83,6 +88,7 @@ impl Component for HomePage {
         let location_mode = use_state(|| LocationMode::Off);
         // Browsing: the map turned with the phone (see `MapCompass`).
         let heading_up = use_state(|| false);
+        let layers_map = controller.clone();
         let layers = vec![
             MapLayer {
                 name: "Transport",
@@ -418,6 +424,7 @@ impl Component for HomePage {
                 layers,
                 open: layers_open,
                 top: 12.,
+                map: layers_map,
             })
     }
 }

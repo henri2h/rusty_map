@@ -124,6 +124,10 @@ pub struct CompiledPoi {
     pub y: f32,
     /// The feature's `name` (often empty) — future hover tooltip.
     pub name: String,
+    /// OpenMapTiles' `rank`: the POI's place among those near it, 1 the most notable (its
+    /// class first, unnamed ones last). Decides which icons show at low zoom and win a clash.
+    /// `0` when the tiles carry none (shortbread), so all count as notable, as before.
+    pub rank: u32,
     pub properties: std::sync::Arc<Properties>,
     /// See `RenderableFeature::id`'s doc comment.
     pub feature_id: Option<u64>,
@@ -398,6 +402,14 @@ fn extract_pois(tile: &RenderableTile, filter: Option<&Filter>) -> Vec<CompiledP
             _ => None,
         };
 
+        let rank = match feature.properties.get("rank") {
+            Some(mvt_reader::feature::Value::UInt(rank)) => *rank as u32,
+            Some(
+                mvt_reader::feature::Value::Int(rank) | mvt_reader::feature::Value::SInt(rank),
+            ) => (*rank).max(0) as u32,
+            _ => 0,
+        };
+
         for &(x, y) in points {
             pois.push(CompiledPoi {
                 kind: kind.clone(),
@@ -405,6 +417,7 @@ fn extract_pois(tile: &RenderableTile, filter: Option<&Filter>) -> Vec<CompiledP
                 x,
                 y,
                 name: name.clone(),
+                rank,
                 properties: feature.properties.clone(),
                 feature_id: feature.id,
             });

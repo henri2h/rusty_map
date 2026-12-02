@@ -170,6 +170,7 @@ async fn main() {
             &mut animator,
             &viewport,
             icons.clone(),
+            None,
             sheet.as_ref(),
             &[],
             &[],

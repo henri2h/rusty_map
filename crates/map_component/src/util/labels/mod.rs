@@ -21,7 +21,7 @@ use crate::style::{StyleLayer, StyleSpec, SymbolLayer, TextPlacement};
 
 use super::{
     renderer::{CompiledLabel, CompiledPoi, LabelAnchor, Properties},
-    sprites::SpriteSheet,
+    sprites::{PoiGroup, SpriteSheet},
     viewport::Viewport,
 };
 
@@ -65,25 +65,24 @@ const FADE_OUT: time::Duration = time::Duration::from_millis(220);
 /// POI icons only make sense at street-level zooms. Default for `StyleSpec::icon_min_zoom`.
 pub const ICON_MIN_ZOOM: f64 = 14.0;
 
-/// On-screen icon size (sprites are 32px sources).
-const ICON_SIZE_PX: f32 = 20.0;
+/// On-screen size of a sprite's whole cell (Maki 11 px glyphs in a 17 px cell, the rest their
+/// halo), so the glyph itself comes out about 12 px.
+const ICON_SIZE_PX: f32 = 19.0;
 
 /// Icons placed after all text (lowest priority) with their own cap and spacing.
 const MAX_ICONS_PER_FRAME: usize = 64;
-const ICON_PADDING_PX: f32 = 6.0;
+const ICON_PADDING_PX: f32 = 4.0;
 
-/// Radius of the pin-style backdrop circle drawn behind each icon, exported so
-/// `map_component`'s hover ring can size itself to sit just outside it.
-pub const ICON_PIN_RADIUS_PX: f32 = ICON_SIZE_PX / 2.0 + 6.0;
-const ICON_PIN_FILL: freya::engine::prelude::Color =
-    freya::engine::prelude::Color::from_argb(235, 255, 255, 255);
-const ICON_PIN_STROKE: freya::engine::prelude::Color =
-    freya::engine::prelude::Color::from_argb(90, 66, 62, 82);
-/// The pin on the night style: grey, not to glare, still light enough for the dark glyph.
-const ICON_PIN_FILL_DARK: freya::engine::prelude::Color =
-    freya::engine::prelude::Color::from_argb(225, 154, 160, 166);
+/// Radius of the coloured disc drawn behind each icon, exported so `map_component`'s hover ring
+/// can size itself to sit just outside it. Small, a margin of a few px around the glyph: the
+/// former 32 px discs crowded street-level maps and hid the streets under them.
+pub const ICON_PIN_RADIUS_PX: f32 = 11.5;
+/// The disc's thin outline, setting it off the map: white by day, the dark map's own near-black
+/// at night (where a white ring glared).
+const ICON_PIN_RING: Color = Color::from_argb(230, 255, 255, 255);
+const ICON_PIN_RING_DARK: Color = Color::from_argb(200, 20, 20, 22);
 
-/// The map shows its night style: pins dim (see [`set_dark`]).
+/// The map shows its night style: pins darker (see [`set_dark`]).
 static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Pins for the night style (`true`) or the day one.
@@ -306,12 +305,16 @@ fn repeat_along_line(
     true
 }
 
+/// A POI's resolved icon: sprite name, its rect in the atlas, and the group its pin is
+/// coloured by.
+type PoiIcon<'a> = (&'a str, Rect, PoiGroup);
+
 /// Sprite lookup for POIs, memoized per distinct kind for one frame (`SpriteSheet::resolve`
 /// formats several candidate names per call): the specific kind's own sprite, else its coarser
 /// class's (see `CompiledPoi::class`).
 struct SpriteResolver<'a> {
     sheet: Option<&'a SpriteSheet>,
-    memo: rustc_hash::FxHashMap<(&'a str, Option<&'a str>), Option<(&'a str, Rect)>>,
+    memo: rustc_hash::FxHashMap<(&'a str, Option<&'a str>), Option<PoiIcon<'a>>>,
 }
 
 impl<'a> SpriteResolver<'a> {
@@ -322,21 +325,63 @@ impl<'a> SpriteResolver<'a> {
         }
     }
 
-    fn resolve(&mut self, poi: &'a CompiledPoi) -> Option<(&'a str, Rect)> {
+    fn resolve(&mut self, poi: &'a CompiledPoi) -> Option<PoiIcon<'a>> {
         let sheet = self.sheet?;
         *self
             .memo
             .entry((poi.kind.as_str(), poi.class.as_deref()))
-            .or_insert_with(|| sheet.resolve_poi(&poi.kind, poi.class.as_deref()))
+            .or_insert_with(|| {
+                let class = poi.class.as_deref();
+                let (name, src) = sheet.resolve_poi(&poi.kind, class)?;
+                Some((name, src, PoiGroup::of(&poi.kind, class)))
+            })
     }
 }
+
+/// How many zoom levels above `StyleSpec::icon_min_zoom` a POI's icon waits, by its rank (see
+/// `CompiledPoi::rank`): the few most notable places of each neighbourhood show first, minor
+/// ones only from street level — at the lowest icon zooms a city's hundreds of shops otherwise
+/// covered the map in icons. The steps follow osm-bright's own POI name layers (ranks 1–14,
+/// 15–24, 25 on), plus a last one for unnamed POIs (bike racks, car parks, post boxes), the least
+/// notable wherever their rank puts them. No step past 25: ranks count within a small cell of
+/// the tile, and in a dense street restaurants and cafés (OpenMapTiles' last class) ranked 50
+/// and more, so a further step hid them all at zooms with plenty of room; from there collisions
+/// and the rank order decide.
+fn icon_zoom_offset(poi: &CompiledPoi, filtered: bool) -> f64 {
+    let rank = if poi.name.is_empty() {
+        u32::MAX
+    } else {
+        poi.rank
+    };
+    let by_rank: f64 = match rank {
+        0..=14 => 0.0,
+        15..=24 => 1.0,
+        u32::MAX => 3.0,
+        _ => 2.0,
+    };
+    if filtered {
+        return by_rank;
+    }
+    DEFERRED_KINDS
+        .iter()
+        .find(|(kind, _)| *kind == poi.kind)
+        .map_or(by_rank, |(_, offset)| by_rank.max(*offset))
+}
+
+/// POI kinds whose icons wait at least this many zoom levels above `StyleSpec::icon_min_zoom`,
+/// whatever their rank, except in a style that shows only some POIs (the transit view, where
+/// stops are the point). OpenMapTiles ranks the bus and school classes above every shop and
+/// restaurant, and a French city has a stop or a school on nearly every block: at the lowest
+/// zooms they took almost every icon spot.
+const DEFERRED_KINDS: &[(&str, f64)] = &[("bus_stop", 2.0), ("school", 1.0), ("kindergarten", 1.0)];
 
 /// Gap between a POI icon's pin and the name below it.
 const ICON_TEXT_GAP_PX: f32 = 2.0;
 
-/// An icon's drawn rect and its padded collision rect, centered on its anchor.
+/// An icon's drawn rect (its disc's bounds) and its padded collision rect, centered on its
+/// anchor.
 fn icon_rects(candidate: &IconCandidate<'_>) -> (Rect, Rect) {
-    let half = ICON_SIZE_PX / 2.0;
+    let half = ICON_PIN_RADIUS_PX;
     let rect = Rect::from_ltrb(
         candidate.screen_x - half,
         candidate.screen_y - half,
@@ -353,8 +398,7 @@ fn draw_icon(
     canvas: &Canvas,
     sheet: &SpriteSheet,
     candidate: &IconCandidate<'_>,
-    sprite_name: &str,
-    src: Rect,
+    (sprite_name, src, group): PoiIcon<'_>,
     rect: Rect,
     animator: &mut LabelAnimator,
     viewport: &Viewport,
@@ -377,6 +421,7 @@ fn draw_icon(
                 angle: 0.0,
                 kind: GhostKind::Icon {
                     sprite: sprite_name.to_string(),
+                    group,
                 },
             },
         });
@@ -386,26 +431,13 @@ fn draw_icon(
     entry.ghost.world_y = world_y;
     icon_paint.set_alpha_f(entry.opacity);
 
-    draw_pin_circle(
+    draw_pin(
         canvas,
+        sheet,
+        src,
+        group,
         candidate.screen_x,
         candidate.screen_y,
-        entry.opacity,
-    );
-    draw_image_cropped(
-        canvas,
-        &sheet.image,
-        src,
-        Rect::from_xywh(
-            rect.left.round(),
-            rect.top.round(),
-            ICON_SIZE_PX,
-            ICON_SIZE_PX,
-        ),
-        freya::engine::prelude::SamplingOptions::new(
-            freya::engine::prelude::FilterMode::Linear,
-            freya::engine::prelude::MipmapMode::None,
-        ),
         icon_paint,
     );
 
@@ -505,7 +537,9 @@ pub fn draw_labels(
     previously_placed: &FxHashSet<u64>,
     animator: &mut LabelAnimator,
     viewport: &Viewport,
-    icons: Vec<IconCandidate<'_>>,
+    mut icons: Vec<IconCandidate<'_>>,
+    // Draw only this group's POI icons and names (see `MapController::poi_group`).
+    only_group: Option<PoiGroup>,
     sprites: Option<&SpriteSheet>,
     // Screen areas no label or icon may cover (the user's location dot): they're drawn over the
     // labels, which would otherwise show half-hidden under them.
@@ -593,6 +627,26 @@ pub fn draw_labels(
     // the centered name, and lost its own collision/cap checks independently, leaving names with
     // no icon. Sprites are only resolved (`sprite_for`) for icons actually considered — there
     // can be thousands of candidates a frame.
+    //
+    // Minor POIs wait for higher zooms (see `icon_zoom_offset`), and the rest go by rank, so the
+    // more notable icon wins where two clash, in the icon pass below as with names. Ties by
+    // feature id, so they don't depend on the order tiles came in.
+    let filtered = style.poi_filter.is_some();
+    // With one group picked the others' icons go, and their names with them (by anchor, see
+    // `icon_at`); the group's own wait one zoom step less, as there is far less to compete
+    // with.
+    let mut hidden_at: FxHashSet<(u32, u32)> = FxHashSet::default();
+    icons.retain(|c| {
+        if let Some(only) = only_group {
+            if PoiGroup::of(&c.poi.kind, c.poi.class.as_deref()) != only {
+                hidden_at.insert((c.screen_x.to_bits(), c.screen_y.to_bits()));
+                return false;
+            }
+            return zoom >= style.icon_min_zoom + (icon_zoom_offset(c.poi, filtered) - 1.0).max(0.0);
+        }
+        zoom >= style.icon_min_zoom + icon_zoom_offset(c.poi, filtered)
+    });
+    icons.sort_by_key(|c| (c.poi.rank, c.poi.name.is_empty(), c.poi.feature_id));
     let mut sprite_for = SpriteResolver::new(sprites);
     let icon_at: rustc_hash::FxHashMap<(u32, u32), usize> = icons
         .iter()
@@ -633,6 +687,12 @@ pub fn draw_labels(
             (candidate.screen_y / DEDUP_CELL_PX) as i32,
         );
         if !dedup.insert(cell) {
+            continue;
+        }
+
+        if !hidden_at.is_empty()
+            && hidden_at.contains(&(candidate.screen_x.to_bits(), candidate.screen_y.to_bits()))
+        {
             continue;
         }
 
@@ -826,7 +886,7 @@ pub fn draw_labels(
             feature_id: label.feature_id,
         });
 
-        if let (Some((i, (sprite_name, src))), Some((icon_rect, icon_collision)), Some(sheet)) =
+        if let (Some((i, poi_icon)), Some((icon_rect, icon_collision)), Some(sheet)) =
             (icon, icon_rects, sprites)
         {
             collisions.insert(icon_collision);
@@ -836,8 +896,7 @@ pub fn draw_labels(
                 canvas,
                 sheet,
                 &icons[i],
-                sprite_name,
-                src,
+                poi_icon,
                 icon_rect,
                 animator,
                 viewport,
@@ -863,7 +922,7 @@ pub fn draw_labels(
             if icons_placed.contains(&i) {
                 continue;
             }
-            let Some((sprite_name, src)) = sprite_for.resolve(candidate.poi) else {
+            let Some(poi_icon) = sprite_for.resolve(candidate.poi) else {
                 continue;
             };
             let (rect, collision_rect) = icon_rects(candidate);
@@ -879,8 +938,7 @@ pub fn draw_labels(
                 canvas,
                 sheet,
                 candidate,
-                sprite_name,
-                src,
+                poi_icon,
                 rect,
                 animator,
                 viewport,
@@ -946,33 +1004,16 @@ pub fn draw_labels(
                 canvas.draw_text_blob(&blob, origin, &fill_paint);
                 canvas.restore();
             }
-            GhostKind::Icon { sprite } => {
+            GhostKind::Icon { sprite, group } => {
                 let Some(sheet) = sprites else {
                     return false;
                 };
                 let Some(src) = sheet.get(sprite) else {
                     return false;
                 };
-                let half = ICON_SIZE_PX / 2.0;
                 let mut paint = Paint::default();
                 paint.set_alpha_f(entry.opacity);
-                draw_pin_circle(canvas, screen_x, screen_y, entry.opacity);
-                draw_image_cropped(
-                    canvas,
-                    &sheet.image,
-                    src,
-                    Rect::from_xywh(
-                        (screen_x - half).round(),
-                        (screen_y - half).round(),
-                        ICON_SIZE_PX,
-                        ICON_SIZE_PX,
-                    ),
-                    freya::engine::prelude::SamplingOptions::new(
-                        freya::engine::prelude::FilterMode::Linear,
-                        freya::engine::prelude::MipmapMode::None,
-                    ),
-                    &paint,
-                );
+                draw_pin(canvas, sheet, src, *group, screen_x, screen_y, &paint);
             }
         }
         true
@@ -1006,24 +1047,53 @@ fn draw_image_cropped(
     canvas.restore();
 }
 
-/// Pin-style backdrop behind a POI icon: filled circle + thin stroke, giving icons a map-pin
-/// look instead of a bare sprite floating on the tile.
-fn draw_pin_circle(canvas: &Canvas, screen_x: f32, screen_y: f32, opacity: f32) {
+/// A POI icon centred on (`screen_x`, `screen_y`): a disc in its group's colour (see
+/// [`PoiGroup::color`]) with a thin ring, and the sprite's glyph in white on it. `paint` carries
+/// the fade's opacity.
+fn draw_pin(
+    canvas: &Canvas,
+    sheet: &SpriteSheet,
+    src: Rect,
+    group: PoiGroup,
+    screen_x: f32,
+    screen_y: f32,
+    paint: &Paint,
+) {
+    let dark = DARK.load(std::sync::atomic::Ordering::Relaxed);
+    let opacity = paint.alpha_f();
     let mut fill = Paint::default();
     fill.set_anti_alias(true);
-    fill.set_color(if DARK.load(std::sync::atomic::Ordering::Relaxed) {
-        ICON_PIN_FILL_DARK
-    } else {
-        ICON_PIN_FILL
-    });
-    fill.set_alpha_f(fill.alpha_f() * opacity);
+    fill.set_color(group.color(dark));
+    fill.set_alpha_f(opacity);
     canvas.draw_circle((screen_x, screen_y), ICON_PIN_RADIUS_PX, &fill);
 
-    let mut stroke = Paint::default();
-    stroke.set_anti_alias(true);
-    stroke.set_style(PaintStyle::Stroke);
-    stroke.set_stroke_width(1.0);
-    stroke.set_color(ICON_PIN_STROKE);
-    stroke.set_alpha_f(stroke.alpha_f() * opacity);
-    canvas.draw_circle((screen_x, screen_y), ICON_PIN_RADIUS_PX, &stroke);
+    let mut ring = Paint::default();
+    ring.set_anti_alias(true);
+    ring.set_style(PaintStyle::Stroke);
+    ring.set_stroke_width(1.5);
+    ring.set_color(if dark {
+        ICON_PIN_RING_DARK
+    } else {
+        ICON_PIN_RING
+    });
+    ring.set_alpha_f(ring.alpha_f() * opacity);
+    canvas.draw_circle((screen_x, screen_y), ICON_PIN_RADIUS_PX, &ring);
+
+    let half = ICON_SIZE_PX / 2.0;
+    draw_image_cropped(
+        canvas,
+        &sheet.image,
+        src,
+        Rect::from_xywh(
+            (screen_x - half).round(),
+            (screen_y - half).round(),
+            ICON_SIZE_PX,
+            ICON_SIZE_PX,
+        ),
+        SamplingOptions::new(
+            freya::engine::prelude::FilterMode::Linear,
+            freya::engine::prelude::MipmapMode::None,
+        ),
+        paint,
+    );
 }

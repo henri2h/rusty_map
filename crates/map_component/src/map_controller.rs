@@ -13,7 +13,7 @@ use crate::{
     style::{self, StyleSpec},
     util::{
         renderer::TILE_SIZE,
-        sprites::SpriteSheet,
+        sprites::{PoiGroup, SpriteSheet},
         tiles::background_delay,
         viewport::{
             MapRotation, Viewport, lonlat_to_center, max_zoom_ui, nearest_copy, world_to_lonlat,
@@ -82,6 +82,9 @@ pub struct MapController {
     pub night: State<bool>,
     /// Points of interest drawn as icons (on by default); off keeps a navigating map calm.
     pub pois: State<bool>,
+    /// Only this kind of place's icons (and names) drawn; `None` draws all of them. Read by the
+    /// label pass each frame, so changing it recompiles no tile.
+    pub poi_group: State<Option<PoiGroup>>,
 
     /// Trip/journey drawn over the map (see [`RouteOverlay`]); `None` draws nothing.
     pub route_overlay: State<Option<Rc<RouteOverlay>>>,
@@ -122,6 +125,7 @@ impl PartialEq for MapController {
             && self.bikes == other.bikes
             && self.night == other.night
             && self.pois == other.pois
+            && self.poi_group == other.poi_group
             && self.route_overlay == other.route_overlay
             && self.markers == other.markers
             && self.pins == other.pins
@@ -150,6 +154,7 @@ impl MapController {
         let bikes = use_state(|| false);
         let night = use_state(|| false);
         let pois = use_state(|| true);
+        let poi_group = use_state::<Option<PoiGroup>>(|| None);
         let route_overlay = use_state::<Option<Rc<RouteOverlay>>>(|| None);
         let markers = use_state::<Option<Rc<MarkerSet>>>(|| None);
         let pins = use_state::<Option<Rc<MarkerSet>>>(|| None);
@@ -172,6 +177,7 @@ impl MapController {
             bikes,
             night,
             pois,
+            poi_group,
             route_overlay,
             markers,
             pins,
@@ -251,6 +257,14 @@ impl MapController {
     pub fn set_pois(&mut self, on: bool) {
         if *self.pois.peek() != on {
             self.pois.set(on);
+            self.platform.request_redraw();
+        }
+    }
+
+    /// Shows only one kind of place's icons, or all of them with `None` (see [`Self::poi_group`]).
+    pub fn set_poi_group(&mut self, group: Option<PoiGroup>) {
+        if *self.poi_group.peek() != group {
+            self.poi_group.set(group);
             self.platform.request_redraw();
         }
     }

@@ -63,6 +63,11 @@ pub struct TappedLine {
 /// How far (screen pixels) from a line a tap still selects it.
 const LINE_HIT_RADIUS_PX: f32 = 10.0;
 
+/// How far (px) from a POI icon's centre a tap still selects it: a 44 px circle, a fingertip,
+/// where the icon itself is barely half that. The map canvas is drawn in dp (freya scales it by
+/// the window's scale factor) and taps arrive in the same units, so this holds on a phone too.
+const ICON_TAP_RADIUS_PX: f32 = 22.0;
+
 pub struct MapInputState {
     pub center: State<CursorPoint>,
     pub zoom: State<f32>,
@@ -382,16 +387,27 @@ pub fn build_on_global_pointer_up(
             }
         }
 
-        // Tap (press without drag): hit-test the labels/icons placed last frame and report the
-        // topmost hit.
+        // Tap (press without drag): hit-test the labels/icons placed last frame. POI icons
+        // first, the one whose centre is nearest within a finger's reach: a tap that only had
+        // to miss the small icon used to select the name below it or a street's name instead.
+        // Then any label the tap lands on, the last drawn (on top) first.
         {
             let placed = placed_labels.borrow();
-            // Reverse order: icons/last-drawn items sit visually on top.
-            let hit = placed.iter().rev().find(|p| {
-                pos.x as f32 >= p.rect.left
-                    && pos.x as f32 <= p.rect.right
-                    && pos.y as f32 >= p.rect.top
-                    && pos.y as f32 <= p.rect.bottom
+            let (x, y) = (pos.x as f32, pos.y as f32);
+            let icon_hit = placed
+                .iter()
+                .filter(|p| p.sprite.is_some())
+                .map(|p| {
+                    let distance = (p.rect.center_x() - x).hypot(p.rect.center_y() - y);
+                    (p, distance)
+                })
+                .filter(|(_, distance)| *distance <= ICON_TAP_RADIUS_PX)
+                .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(p, _)| p);
+            let hit = icon_hit.or_else(|| {
+                placed.iter().rev().find(|p| {
+                    x >= p.rect.left && x <= p.rect.right && y >= p.rect.top && y <= p.rect.bottom
+                })
             });
             match hit {
                 Some(hit) => {
