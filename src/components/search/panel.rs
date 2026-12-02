@@ -1004,14 +1004,9 @@ fn results_dropdown(
         });
     // The searches sort from the middle of the map above the sheet, which is not where the
     // user stands: sorted again from the point the distances are shown from, so the list
-    // really reads nearest first.
+    // really reads nearest first, after the places named exactly as typed.
     let mut results = results;
-    results.sort_by(|a, b| {
-        let distance = |result: &SearchResult| {
-            search::distance_m(origin.0, origin.1, result.lat, result.lon)
-        };
-        distance(a).total_cmp(&distance(b))
-    });
+    sort_for_query(&mut results, &search.query.peek(), origin);
     let body = if !results.is_empty() {
         let count = results.len();
         let rows = results.into_iter().enumerate().flat_map(|(index, result)| {
@@ -1326,7 +1321,7 @@ pub(crate) async fn find_places(
         None => match search::search_address(text.clone(), bias).await {
             Ok(list) if !list.is_empty() => list,
             photon => {
-                let ign = search::search_ign(text, bias).await;
+                let ign = search::search_ign(text.clone(), bias).await;
                 match (photon, ign) {
                     (_, Ok(list)) if !list.is_empty() => list,
                     (Ok(list), _) => list,
@@ -1335,13 +1330,36 @@ pub(crate) async fn find_places(
             }
         },
     };
-    found.sort_by(|a, b| {
+    sort_for_query(&mut found, &text, origin);
+    Ok(found)
+}
+
+/// Sorts `results` nearest to `origin` (`(lat, lon)`) first, except that what is named exactly
+/// as `query` comes before the rest, the largest settlement first: "Marseille" lists the city
+/// before its arrondissements, which are nearer to someone standing in one of them but not what
+/// was asked for, and before the hamlet and the statue of that name.
+fn sort_for_query(results: &mut [SearchResult], query: &str, origin: (f64, f64)) {
+    let wanted = fold(query);
+    results.sort_by(|a, b| {
+        let rank = |result: &SearchResult| {
+            if fold(&result.name) != wanted {
+                return 9;
+            }
+            match (result.osm_key.as_str(), result.category.as_str()) {
+                ("place", "city") => 0,
+                ("place", "town") => 1,
+                ("place", "village") => 2,
+                ("place", _) => 3,
+                _ => 4,
+            }
+        };
         let distance = |result: &SearchResult| {
             search::distance_m(origin.0, origin.1, result.lat, result.lon)
         };
-        distance(a).total_cmp(&distance(b))
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| distance(a).total_cmp(&distance(b)))
     });
-    Ok(found)
 }
 
 /// A search result as the main search lists it — its kind's icon on a tinted disc, its name,
