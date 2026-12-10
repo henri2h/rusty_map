@@ -315,18 +315,27 @@ fn places_chips(map: MapController) -> Element {
                 .font_weight(FontWeight::BOLD)
                 .color(theme::text()),
         )
-        .child(
-            rect()
-                .horizontal()
-                .width(Size::fill())
-                .content(Content::wrap_spacing(8.0))
-                .spacing(8.0)
-                .child(chip("All", None, None))
-                .children(
+        // Two rows of four rather than a wrapping row: torin measures a wrapped child in what is
+        // left of its row, so the chip at the end of the first row ("Transport" on the phone) was
+        // squeezed to a column of letters instead of moving to the next row.
+        .children(
+            std::iter::once(chip("All", None, None))
+                .chain(
                     PoiGroup::ALL
                         .into_iter()
                         .map(|group| chip(group.label(), Some(dot(group)), Some(group))),
-                ),
+                )
+                .collect::<Vec<_>>()
+                .chunks(4)
+                .map(|row| {
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .spacing(8.0)
+                        .children(row.iter().cloned().map(|chip| chip.into_element()))
+                        .into_element()
+                })
+                .collect::<Vec<_>>(),
         )
         .into_element()
 }

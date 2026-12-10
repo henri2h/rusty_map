@@ -7,6 +7,10 @@
 //! on the grab bar, or on the content while that isn't scrolled, moves the sheet either way; the
 //! release settles it on a detent with a short animation. Below [`Detent::Full`] the content
 //! doesn't drag-scroll (see [`SheetState::content_scrolls`]), or both would move at once.
+//!
+//! A floating card can behave the same way with two detents, its content's height and nearly
+//! the window's (see [`use_card_sheet_state`]): guidance's add-a-stop panel rises so that more
+//! of its list shows.
 
 use freya::{animation::*, prelude::*};
 use torin::geometry::Area;
@@ -73,6 +77,17 @@ enum Settle {
     Close,
 }
 
+/// What a sheet's detents rest at.
+#[derive(Clone, Copy, PartialEq)]
+enum Rests {
+    /// The drawer's three, from the screen and the window (see [`Detent::height`]).
+    Drawer,
+    /// A floating card's two: [`Detent::Collapsed`] at `collapsed`, its content's height as the
+    /// card measures it, and [`Detent::Full`] at the window's height less the insets and
+    /// `margins`. Heights are then counted from the card's bottom edge, not the window's.
+    Card { collapsed: State<f32>, margins: f32 },
+}
+
 /// The sheet's detent and ongoing drag, shared with what's inside it through context.
 #[derive(Clone, Copy, PartialEq)]
 pub struct SheetState {
@@ -84,6 +99,7 @@ pub struct SheetState {
     /// fills.
     screen: Memo<Screen>,
     window: State<Area>,
+    rests: Rests,
 }
 
 /// The drawer sheet's state, provided to its content. `window` is the map's area, which fills
@@ -96,9 +112,27 @@ pub fn use_sheet_state(window: State<Area>) -> SheetState {
         settle: use_state(|| (0, 0)),
         screen,
         window,
+        rests: Rests::Drawer,
     };
     use_provide_context(move || state);
     state
+}
+
+/// A floating card's sheet state: it rests at `collapsed`, the height its content gives it
+/// (measured by the card), or rises to the window's height less the insets and `margins` (what
+/// stays clear above and below the card). A drag moves it as it does the drawer; a pull down
+/// from collapsed closes it. Not provided as context, unlike the drawer's: the card sits outside
+/// the drawer, and what's inside the drawer consumes the drawer's.
+pub fn use_card_sheet_state(window: State<Area>, collapsed: State<f32>, margins: f32) -> SheetState {
+    let screen = use_consume::<Memo<Screen>>();
+    SheetState {
+        detent: use_state(|| Detent::Collapsed),
+        drag: use_state(Drag::default),
+        settle: use_state(|| (0, 0)),
+        screen,
+        window,
+        rests: Rests::Card { collapsed, margins },
+    }
 }
 
 impl SheetState {
@@ -113,7 +147,47 @@ impl SheetState {
 
     /// `detent`'s height on this screen, in logical pixels.
     pub fn height(&self, detent: Detent) -> f32 {
-        detent.height(*self.screen.peek(), self.window.peek().size.height)
+        let window_height = self.window.peek().size.height;
+        match self.rests {
+            Rests::Drawer => detent.height(*self.screen.peek(), window_height),
+            Rests::Card { collapsed, margins } => {
+                let collapsed = *collapsed.peek();
+                match detent {
+                    // A card never rests at half height: as collapsed, so that `cover` frames
+                    // things above the collapsed card.
+                    Detent::Collapsed | Detent::Half => collapsed,
+                    Detent::Full => {
+                        let insets = self.screen.peek().insets;
+                        (window_height - insets.top - insets.bottom - margins).max(collapsed)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The detents this sheet rests at, lowest first.
+    fn detents(&self) -> &'static [Detent] {
+        match self.rests {
+            Rests::Drawer => &Detent::ALL,
+            Rests::Card { .. } => &[Detent::Collapsed, Detent::Full],
+        }
+    }
+
+    /// Where the sheet rests when it opens.
+    fn opening(&self) -> Detent {
+        match self.rests {
+            Rests::Drawer => Detent::Half,
+            Rests::Card { .. } => Detent::Collapsed,
+        }
+    }
+
+    /// What a tap on the grab bar opens from `detent`.
+    fn tapped(&self, detent: Detent) -> Detent {
+        match self.rests {
+            Rests::Drawer => detent.tapped(),
+            Rests::Card { .. } if detent == Detent::Full => Detent::Collapsed,
+            Rests::Card { .. } => Detent::Full,
+        }
     }
 
     /// How much of the map the sheet covers at `detent`, for framing things above it: at most its
@@ -134,10 +208,12 @@ impl SheetState {
         self.start_settle(from);
     }
 
-    /// Back to half height without animating: for a sheet that opens (nothing to animate from).
+    /// Back to where it opens (the drawer at half height, a card collapsed) without animating:
+    /// for a sheet that opens (nothing to animate from).
     pub fn reset(&mut self) {
-        if *self.detent.peek() != Detent::Half {
-            self.detent.set(Detent::Half);
+        let opening = self.opening();
+        if *self.detent.peek() != opening {
+            self.detent.set(opening);
         }
     }
 
@@ -173,7 +249,7 @@ impl SheetState {
             .on_press(move |_: Event<PressEventData>| {
                 if !state.drag.peek().moved {
                     haptic(Haptic::Press);
-                    let detent = state.peek_detent().tapped();
+                    let detent = state.tapped(state.peek_detent());
                     state.set_detent(detent);
                 }
             })
@@ -223,8 +299,8 @@ impl SheetState {
     }
 
     /// Ends a drag, settling the sheet on the detent nearest where it was let go, one at least
-    /// in the drag's direction. `on_close` runs for a pull down from the collapsed sheet, or a
-    /// swipe from higher that lets it go below its collapsed height. Wire as
+    /// in the drag's direction. `on_close` runs for a pull down from the collapsed sheet, or (the
+    /// drawer) a swipe from higher that lets it go below its collapsed height. Wire as
     /// a *capture* global pointer up: a drag's release then doesn't press what it ends over (a
     /// trip card, which would re-fit the map to the sheet as it was mid-drag).
     pub fn on_release(
@@ -263,6 +339,29 @@ impl SheetState {
         }
     }
 
+    /// The mouse wheel over the sheet (desktop, where there's no drag to raise it): scrolling
+    /// down raises it to full height first — below it the content isn't scrolled, as for a drag;
+    /// scrolling up with the content at its top lowers it back to where it opens. Wire as a
+    /// (bubbling) wheel handler: the content's scroll view, at full height, takes what it can
+    /// scroll before this sees it.
+    pub fn on_wheel(self, scroll: SheetScroll) -> impl FnMut(Event<WheelEventData>) + 'static {
+        let mut state = self;
+        move |e: Event<WheelEventData>| {
+            let detent = state.peek_detent();
+            let target = if e.delta_y < 0.0 {
+                Detent::Full
+            } else if e.delta_y > 0.0 && detent == Detent::Full && scroll.at_top() {
+                state.opening()
+            } else {
+                return;
+            };
+            e.stop_propagation();
+            if target != detent && state.drag.peek().start.is_none() {
+                state.set_detent(target);
+            }
+        }
+    }
+
     /// Where a drag `offset` down from `current` comes to rest.
     fn settle(&self, current: Detent, offset: f32) -> Settle {
         if offset.abs() < DRAG_SLOP {
@@ -272,13 +371,19 @@ impl SheetState {
             return Settle::Close;
         }
         let released = self.height(current) - offset;
-        // Swiped down past where the collapsed sheet would rest: gone, not lowered.
-        if current != Detent::Collapsed && released < self.height(Detent::Collapsed) {
+        // Swiped down past where the collapsed drawer would rest: gone, not lowered. Not a
+        // card: its collapsed height is most of its full one, so a swipe lowering it overshoots
+        // easily.
+        if self.rests == Rests::Drawer
+            && current != Detent::Collapsed
+            && released < self.height(Detent::Collapsed)
+        {
             return Settle::Close;
         }
         let down = offset > 0.0;
-        Detent::ALL
-            .into_iter()
+        self.detents()
+            .iter()
+            .copied()
             .filter(|detent| {
                 if down {
                     *detent < current

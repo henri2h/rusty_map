@@ -1532,7 +1532,6 @@ dependencies = [
 [[package]]
 name = "freya"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "cfg-if",
  "freya-android",
@@ -1552,7 +1551,6 @@ dependencies = [
 [[package]]
 name = "freya-android"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "freya-components",
  "freya-core",
@@ -1566,7 +1564,6 @@ dependencies = [
 [[package]]
 name = "freya-animation"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "easer",
  "freya-core",
@@ -1575,7 +1572,6 @@ dependencies = [
 [[package]]
 name = "freya-clipboard"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "freya-core",
  "futures-util",
@@ -1586,7 +1582,6 @@ dependencies = [
 [[package]]
 name = "freya-components"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -1608,7 +1603,6 @@ dependencies = [
 [[package]]
 name = "freya-core"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "accesskit",
  "async-io",
@@ -1642,7 +1636,6 @@ dependencies = [
 [[package]]
 name = "freya-edit"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "bitflags 2.13.0",
  "freya-clipboard",
@@ -1656,7 +1649,6 @@ dependencies = [
 [[package]]
 name = "freya-engine"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "freya-skia-safe",
 ]
@@ -1664,7 +1656,6 @@ dependencies = [
 [[package]]
 name = "freya-icons"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "bytes",
 ]
@@ -1672,7 +1663,6 @@ dependencies = [
 [[package]]
 name = "freya-material-design"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "freya-animation",
  "freya-components",
@@ -1683,7 +1673,6 @@ dependencies = [
 [[package]]
 name = "freya-metrics-plugin"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "freya-core",
  "freya-engine",
@@ -1694,7 +1683,6 @@ dependencies = [
 [[package]]
 name = "freya-router"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "freya-core",
  "freya-router-macro",
@@ -1706,7 +1694,6 @@ dependencies = [
 [[package]]
 name = "freya-router-macro"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1717,7 +1704,6 @@ dependencies = [
 [[package]]
 name = "freya-sdk"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "freya-core",
 ]
@@ -1766,7 +1752,6 @@ dependencies = [
 [[package]]
 name = "freya-winit"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "accesskit",
  "accesskit_xplat",
@@ -3484,7 +3469,6 @@ checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
 [[package]]
 name = "pathgraph"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 
 [[package]]
 name = "percent-encoding"
@@ -3842,7 +3826,6 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "ragnarok"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "euclid",
  "hashbrown 0.16.1",
@@ -4732,7 +4715,6 @@ dependencies = [
 [[package]]
 name = "tiny-cache"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "rustc-hash",
  "smallvec",
@@ -4741,7 +4723,6 @@ dependencies = [
 [[package]]
 name = "tiny-diff"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "hashbrown 0.16.1",
  "rustc-hash",
@@ -4750,7 +4731,6 @@ dependencies = [
 [[package]]
 name = "tiny-notify"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 
 [[package]]
 name = "tiny-skia"
@@ -4918,7 +4898,6 @@ checksum = "756daf9b1013ebe47a8776667b466417e2d4c5679d441c26230efd9ef78692db"
 [[package]]
 name = "torin"
 version = "0.6.0-alpha.2"
-source = "git+https://github.com/henri2h/freya?branch=henri2h%2Frebased#f0fb025580208b14ef29f9fea9c706294c66c9b6"
 dependencies = [
  "euclid",
  "hashbrown 0.16.1",

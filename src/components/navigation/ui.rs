@@ -22,6 +22,7 @@ use crate::{
         },
         poi_icon::lucide_icon,
         search::{category_tags, stop_kinds},
+        sheet::{Detent, use_card_sheet_state},
         vehicle::{self, Vehicle, use_vehicle},
     },
     location::{self, Reading},
@@ -2299,6 +2300,18 @@ impl Component for AlongPanel {
         let screen = use_screen();
         let nav = use_consume::<NavigationController>();
         let query = use_state(String::new);
+        // A sheet over the bottom bar: collapsed, as tall as its content up to about half the
+        // window; dragged up (or the wheel scrolled down), raised to just under the banner so
+        // that more of the list shows. Its height as laid out collapsed, for a drag to start
+        // from.
+        let window = nav.map.viewport_size;
+        let mut collapsed = use_state(|| 0.0f32);
+        let mut sheet = use_card_sheet_state(window, collapsed, BANNER_CLEARANCE + BOTTOM_BAR_CLEARANCE);
+        let sheet_offset = sheet.use_offset();
+        let sheet_scroll = use_sheet_scroll();
+        // What's above the list (grab bar, tabs, the tab's own controls) as laid out: the
+        // collapsed list gets the rest of the collapsed card's room.
+        let mut controls_height = use_state(|| 0.0f32);
         // Closed: its pins off the map, and back to following the car (its lists showed the
         // whole trip, see `AlongList`).
         let mut was_open = use_state(|| false);
@@ -2314,6 +2327,8 @@ impl Component for AlongPanel {
                 }
                 was_open.set(open);
                 if !open {
+                    // Opened again, collapsed.
+                    sheet.reset();
                     nav.map.remove_layer(ALONG_LAYER);
                     nav.along_places.set(Rc::new(Vec::new()));
                     nav.end_overview(screen.insets);
@@ -2408,17 +2423,23 @@ impl Component for AlongPanel {
                     .on_press(move |_: Event<PressEventData>| panel.set(None))
                     .child(icon(lucide::x(), theme::text_muted(), 18.0)),
             );
+        // Laid out as the stop tab's kinds of stop: across the row, one each. Six to a row: no
+        // icon, smaller text, still a full-height target.
         let fuels = (kind == AlongKind::Fuel).then(|| {
             rect()
                 .horizontal()
-                .spacing(6.0)
-                // Clear of the tabs above: closer, the two rows of chips ran together.
-                .margin((12.0f32, 0.0f32, 0.0f32, 0.0f32))
+                .content(Content::flex())
+                .width(Size::fill())
+                .spacing(5.0)
+                .margin((ALONG_GAP, 0.0f32, 0.0f32, 0.0f32))
                 .children(Fuel::ALL.into_iter().map(|option| {
                     let selected = option == fuel;
                     rect()
-                        .padding((tap_padding(3.0), 9.0))
-                        .corner_radius(12.0f32)
+                        .width(Size::flex(1.0))
+                        .main_align(Alignment::Center)
+                        .cross_align(Alignment::Center)
+                        .padding((tap_padding(5.0), 2.0))
+                        .corner_radius(16.0f32)
                         .background(if selected { theme::accent_tint() } else { theme::surface_alt() })
                         .cursor(CursorIcon::Pointer)
                         .on_press(move |_: Event<PressEventData>| {
@@ -2432,7 +2453,9 @@ impl Component for AlongPanel {
                             label()
                                 .text(option.label())
                                 .font_size(text_size(12.0))
-                                .color(if selected { theme::accent() } else { theme::text_muted() }),
+                                .font_weight(FontWeight::BOLD)
+                                .color(if selected { theme::accent() } else { theme::text() })
+                                .max_lines(1),
                         )
                         .into_element()
                 }))
@@ -2448,7 +2471,7 @@ impl Component for AlongPanel {
                 .vertical()
                 .width(Size::fill())
                 .spacing(6.0)
-                .margin((8.0f32, 0.0f32, 0.0f32, 0.0f32))
+                .margin((ALONG_GAP, 0.0f32, 0.0f32, 0.0f32))
                 .child(
                     Input::new(query)
                         .placeholder("Search for a stop…")
@@ -2527,20 +2550,62 @@ impl Component for AlongPanel {
         });
 
         // Typing a stop's name: just above the keyboard (which covers the bottom bar), and no
-        // taller than the room left under the banner.
+        // taller than the room left under the banner. No sheet then: the list scrolls as it is.
         let keyboard = screen.insets.keyboard;
-        let (bottom, max_height) = if keyboard > 0.0 {
+        let as_sheet = keyboard == 0.0;
+        let window_height = window.read().size.height;
+        let detent = sheet.detent();
+        // The height the sheet is drawn at, dragged or settling.
+        let drawn = sheet.height(detent) - sheet_offset;
+        // Resting collapsed, the card takes its content's height; moving or raised, the height
+        // it's drawn at, pulled down below the collapsed height by sliding it down.
+        let resting = !as_sheet || (detent == Detent::Collapsed && sheet_offset == 0.0);
+        let lowered = (sheet.height(Detent::Collapsed) - drawn).max(0.0);
+        let collapsed_max = window_height * ALONG_COLLAPSED_PERCENT / 100.0;
+        let list = if !as_sheet {
+            ListFit::Keyboard
+        } else if detent == Detent::Full {
+            ListFit::Raised
+        } else if resting {
+            ListFit::Collapsed {
+                max: (collapsed_max - *controls_height.read() - ALONG_BOTTOM_PADDING).max(60.0),
+            }
+        } else {
+            ListFit::Moving
+        };
+        let (bottom, max_height) = if !as_sheet {
             (
                 keyboard + 8.0,
                 screen.window_less(keyboard + 8.0 + screen.insets.top + BANNER_CLEARANCE),
             )
         } else {
             (
-                BOTTOM_BAR_CLEARANCE + screen.insets.bottom,
-                Size::window_percent(52.),
+                BOTTOM_BAR_CLEARANCE + screen.insets.bottom - lowered,
+                Size::px(collapsed_max),
             )
         };
-        rect()
+        // Pulled down from collapsed: closed, as its ✕ does.
+        let on_close = move || {
+            haptic(Haptic::Press);
+            panel.set(None);
+        };
+        // The tab's controls end in a tappable row on the stop tab ("Pick on the map"), whose
+        // padding already parts it from the list: the gap counts it in.
+        let controls_gap = if kind == AlongKind::Place {
+            (ALONG_GAP - tap_padding(3.0)).max(0.0)
+        } else {
+            ALONG_GAP
+        };
+        let controls = rect()
+            .vertical()
+            .width(Size::fill())
+            .padding((0.0f32, 0.0f32, controls_gap, 0.0f32))
+            .on_sized(move |e: Event<SizedEventData>| controls_height.set_if_modified(e.area.height()))
+            .maybe_child(as_sheet.then(|| sheet.grab_bar(theme::divider())))
+            .child(header)
+            .maybe_child(fuels)
+            .maybe_child(search);
+        let card = rect()
             .position(
                 Position::new_absolute()
                     // Below the window's bottom edge: kept, not seen, not tapped.
@@ -2549,22 +2614,43 @@ impl Component for AlongPanel {
             )
             .maybe(offering, |r| r.opacity(0.0))
             .width(screen.window_less(16.0))
-            .max_height(max_height)
+            .maybe(resting, |r| r.max_height(max_height))
+            .maybe(!resting, |r| r.height(Size::px(drawn.max(sheet.height(Detent::Collapsed)))))
             .layer(Layer::OverlayLevel(2))
-            .padding(12.0f32)
+            // The grab bar's own padding stands for the top one.
+            .padding(if as_sheet {
+                (0.0f32, 12.0f32, ALONG_BOTTOM_PADDING, 12.0f32)
+            } else {
+                (12.0f32, 12.0f32, 12.0f32, 12.0f32)
+            })
             .corner_radius(16.0f32)
             // Scrolled rows stay inside the card, not drawn over the map.
             .overflow(Overflow::Clip)
             .background(theme::surface())
             .shadow((0.0f32, 2.0f32, 12.0f32, 0.0f32, Color::from_argb(70, 0, 0, 0)))
-            .vertical()
-            .child(header)
-            .maybe_child(fuels)
-            .maybe_child(search)
+            .vertical();
+        let card = if as_sheet {
+            card.on_sized(move |e: Event<SizedEventData>| {
+                if resting && !offering {
+                    collapsed.set_if_modified(e.area.height());
+                }
+            })
+            // The whole card drags, not only its grab bar (unless its list is scrolled).
+            .on_pointer_down(sheet.on_sheet_grab(sheet_scroll))
+            // Captured: a touch drag on the raised list's scroll view prevents the plain move
+            // events, so a drag down from the list at its top never lowered the card.
+            .on_capture_global_pointer_move(sheet.on_move())
+            .on_capture_global_pointer_up(sheet.on_release(on_close))
+            .on_wheel(sheet.on_wheel(sheet_scroll))
+        } else {
+            card
+        };
+        card.child(controls)
             .child(AlongList {
                 kind,
                 fuel,
-                keyboard_up: keyboard > 0.0,
+                fit: list,
+                scroll: sheet_scroll,
                 query: query.read().trim().to_string(),
                 route: trip.route.clone(),
                 along: (along / 500.0).floor() * 500.0,
@@ -2573,6 +2659,27 @@ impl Component for AlongPanel {
             })
             .into_element()
     }
+}
+
+/// The gap between the add-a-stop card's rows of controls, and between them and its list.
+const ALONG_GAP: f32 = 10.0;
+/// Under the add-a-stop card's list, so that its last row doesn't end flush with the card.
+const ALONG_BOTTOM_PADDING: f32 = 10.0;
+/// The add-a-stop card, collapsed, stands at most this share of the window.
+const ALONG_COLLAPSED_PERCENT: f32 = 52.0;
+
+/// How [`AlongList`] fits in its card.
+#[derive(Clone, Copy, PartialEq)]
+enum ListFit {
+    /// The keyboard up: in the little room left, scrolling.
+    Keyboard,
+    /// The card collapsed: up to `max` tall, not scrolling — a drag or the wheel raises the
+    /// card first.
+    Collapsed { max: f32 },
+    /// The card dragged or settling below its raised height: the room it leaves, not scrolling.
+    Moving,
+    /// The card raised: the room it leaves, scrolling.
+    Raised,
 }
 
 /// The layer the trip through a stop on offer is drawn in.
@@ -2815,8 +2922,9 @@ enum AlongLoad {
 struct AlongList {
     kind: AlongKind,
     fuel: Fuel,
-    /// The keyboard is up: the list gets the little room left.
-    keyboard_up: bool,
+    fit: ListFit,
+    /// Whether the raised list is scrolled, for a drag on it to lower the card at its top.
+    scroll: SheetScroll,
     /// [`AlongKind::Place`]: what's searched for.
     query: String,
     route: Rc<Route>,
@@ -2971,21 +3079,47 @@ impl Component for AlongList {
                     .collect()
             }
         };
-        ScrollView::new()
-            .width(Size::fill())
-            .height(Size::auto())
-            .max_height(Size::window_percent(if self.keyboard_up { 18. } else { 34. }))
-            .margin((12.0f32, 0.0f32, 0.0f32, 0.0f32))
-            .direction(Direction::vertical())
-            .children(body)
-            .maybe_child(source.map(|(text, url)| {
-                rect()
-                    .cursor(CursorIcon::Pointer)
-                    .margin((6.0f32, 0.0f32, 0.0f32, 0.0f32))
-                    .on_press(move |_: Event<PressEventData>| crate::mobile::open_url(url))
-                    .child(label().text(text).font_size(text_size(11.0)).color(LINK))
+        let source = source.map(|(text, url)| {
+            rect()
+                .cursor(CursorIcon::Pointer)
+                .margin((6.0f32, 0.0f32, 0.0f32, 0.0f32))
+                .on_press(move |_: Event<PressEventData>| crate::mobile::open_url(url))
+                .child(label().text(text).font_size(text_size(11.0)).color(LINK))
+                .into_element()
+        });
+        let scroll = self.scroll;
+        match self.fit {
+            ListFit::Keyboard | ListFit::Raised => {
+                let raised = self.fit == ListFit::Raised;
+                scroll
+                    .track(ScrollView::new())
+                    .width(Size::fill())
+                    .maybe(raised, |view| view.height(Size::fill()))
+                    .maybe(!raised, |view| view.height(Size::auto()).max_height(Size::window_percent(18.)))
+                    .direction(Direction::vertical())
+                    .child(scroll.marker())
+                    .children(body)
+                    .maybe_child(source)
                     .into_element()
-            }))
+            }
+            // Below its raised height the card is what a drag (or the wheel) moves: the list
+            // doesn't scroll, only shows what fits.
+            ListFit::Collapsed { .. } | ListFit::Moving => rect()
+                .vertical()
+                .width(Size::fill())
+                .map(
+                    match self.fit {
+                        ListFit::Collapsed { max } => Some(max),
+                        _ => None,
+                    },
+                    |list, max| list.max_height(Size::px(max)),
+                )
+                .maybe(self.fit == ListFit::Moving, |list| list.height(Size::fill()))
+                .overflow(Overflow::Clip)
+                .children(body)
+                .maybe_child(source)
+                .into_element(),
+        }
     }
 
     fn render_key(&self) -> DiffKey {
